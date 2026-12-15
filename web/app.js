@@ -410,7 +410,7 @@ const Reconexion = {
       try {
         this.fuente = new EventSource('https://ntfy.sh/' + canal + '/sse');
         this.fuente.onmessage = ev => {
-          try { const m = JSON.parse(ev.data); if (m.event === 'message' && /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|lhr\.life)$/.test(m.message) && m.message !== Red.base) this.probarNueva(m.message); } catch (e) {}
+          try { const m = JSON.parse(ev.data); if (m.event === 'message' && /^https:\/\/([a-z0-9-]+\.trycloudflare\.com|[a-z0-9-]+(\.[a-z0-9-]+)*\.lhr\.life)$/.test(m.message) && m.message !== Red.base) this.probarNueva(m.message); } catch (e) {}
         };
       } catch (e) {}
     }
@@ -456,7 +456,7 @@ async function conectarLaptop(codigo, silencioso) {
   if (res !== 'ok') {
     try {
       const t = await (await fetch('https://ntfy.sh/' + await canalDe(codigo) + '/json?poll=1&since=all', {cache: 'no-store'})).text();
-      const msgs = t.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(m => m && m.event === 'message' && /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|lhr\.life)$/.test(m.message));
+      const msgs = t.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(m => m && m.event === 'message' && /^https:\/\/([a-z0-9-]+\.trycloudflare\.com|[a-z0-9-]+(\.[a-z0-9-]+)*\.lhr\.life)$/.test(m.message));
       base = msgs.length ? msgs[msgs.length - 1].message : null;
     } catch (e) { base = null; }
     res = base ? await probarBase(base, codigo) : 'no';

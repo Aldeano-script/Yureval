@@ -164,7 +164,7 @@ class Tunel:
         fin = time.time() + 45
         for linea in iter(self.proceso.stdout.readline, b""):
             t = linea.decode("utf-8", "replace")
-            m = re.search(r"https://[a-z0-9-]+\.lhr\.life", t)
+            m = re.search(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.lhr\.life", t)
             if m:
                 self.url = m.group(0)
                 break
