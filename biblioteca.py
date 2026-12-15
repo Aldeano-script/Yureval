@@ -375,6 +375,54 @@ class Biblioteca:
             if len(self.playlists) == antes:
                 raise KeyError(pid)
             self._guardar(self.archivo_pl, self.playlists)
+        self._borrar_portadas_pl(pid)
+
+    # ---------- portadas de playlists ----------
+    def _dir_portadas(self):
+        d = self.carpeta / ".yureval" / "portadas"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _borrar_portadas_pl(self, pid):
+        for ext in (".jpg", ".png"):
+            try:
+                (self._dir_portadas() / (pid + ext)).unlink()
+            except OSError:
+                pass
+
+    def poner_portada_playlist(self, pid, datos):
+        if datos[:3] == b"\xff\xd8\xff":
+            ext = ".jpg"
+        elif datos[:8] == b"\x89PNG\r\n\x1a\n":
+            ext = ".png"
+        else:
+            raise ValueError("La imagen debe ser JPG o PNG.")
+        with self.candado:
+            pl = next((p for p in self.playlists if p["id"] == pid), None)
+            if not pl:
+                raise KeyError(pid)
+            self._borrar_portadas_pl(pid)
+            (self._dir_portadas() / (pid + ext)).write_bytes(datos)
+            pl["portada"] = int(time.time() * 1000)
+            self._guardar(self.archivo_pl, self.playlists)
+            return dict(pl)
+
+    def quitar_portada_playlist(self, pid):
+        with self.candado:
+            pl = next((p for p in self.playlists if p["id"] == pid), None)
+            if not pl:
+                raise KeyError(pid)
+            self._borrar_portadas_pl(pid)
+            pl.pop("portada", None)
+            self._guardar(self.archivo_pl, self.playlists)
+            return dict(pl)
+
+    def portada_playlist(self, pid):
+        for ext, mime in ((".jpg", "image/jpeg"), (".png", "image/png")):
+            f = self._dir_portadas() / (pid + ext)
+            if f.is_file():
+                return f.read_bytes(), mime
+        return None, None
 
     def playlists_por_genero(self):
         generos = [g for g in self.lista()["generos"] if g != SIN_GENERO]
@@ -428,6 +476,11 @@ class Biblioteca:
                 indice.append({"id": c["id"], "archivo": arc, "agregada": c["agregada"],
                                "titulo": c["titulo"], "artista": c["artista"], "album": c["album"],
                                "genero": c["genero"], "duracion": c["duracion"]})
+            for p in pls:
+                if p.get("portada"):
+                    img, mime = self.portada_playlist(p["id"])
+                    if img:
+                        z.writestr(f"Yureval/portadas/{p['id']}" + (".png" if mime == "image/png" else ".jpg"), img)
             z.writestr("Yureval/yureval.json", json.dumps(
                 {"app": "Yureval", "version": 1, "canciones": indice, "playlists": pls}, ensure_ascii=False))
         return tmp, f"Yureval - {nombre}.zip"

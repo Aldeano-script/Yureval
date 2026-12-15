@@ -15,14 +15,16 @@ import socket
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import uuid
 import webbrowser
 import zipfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 AQUI = Path(__file__).resolve().parent
 WEB = AQUI / "web"
@@ -31,7 +33,9 @@ PUERTO = int(os.environ.get("YUREVAL_PUERTO", "8777"))
 BITRATES = {"320", "256", "192", "128"}
 
 sys.path.insert(0, str(AQUI))
-from biblioteca import Biblioteca, _id as id_de_rel  # noqa: E402
+from biblioteca import Biblioteca, _id as id_de_rel, _norm  # noqa: E402
+import migrar  # noqa: E402
+from tunel import Tunel, nuevo_codigo  # noqa: E402
 
 try:
     import yt_dlp
@@ -175,6 +179,286 @@ def etiquetar(ruta, cancion):
         pass
 
 
+def limpiar_cancion(c):
+    """Valida una canción que llega del navegador (de Buscar, de una radio o de una migración)."""
+    if not isinstance(c, dict) or not isinstance(c.get("titulo"), str) or not c["titulo"].strip():
+        return None
+    return {"titulo": c["titulo"].strip()[:200],
+            "artistas": [str(a)[:120] for a in (c.get("artistas") or []) if a][:5],
+            "album": str(c.get("album") or "")[:200], "genero": str(c.get("genero") or "")[:80],
+            "duracion": int(c.get("duracion") or 0) if str(c.get("duracion") or "0").isdigit() else 0,
+            "portada": str(c.get("portada") or "")[:500],
+            "album_deezer": c.get("album_deezer") if isinstance(c.get("album_deezer"), int) else None}
+
+
+def _bajar_bytes(url, limite=15_000_000):
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=AGENTE), timeout=20) as r:
+        return r.read(limite)
+
+
+def _json_de(url):
+    return json.loads(_bajar_texto(url))
+
+
+# ---------------- escuchar en línea ----------------
+VID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+STREAMS = {}    # id de video -> dirección del audio y cuándo vence
+ELEGIDOS = {}   # canción (artista|título) -> id de video
+CANDADO_STREAM = threading.Lock()
+
+
+def vid_de(url):
+    q = urlparse(url or "")
+    host = (q.hostname or "").lower()
+    v = ""
+    if host.endswith("youtu.be"):
+        v = q.path.strip("/").split("/")[0]
+    elif "youtube.com" in host:
+        v = (parse_qs(q.query).get("v") or [""])[0]
+        if not v:
+            m = re.match(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})", q.path)
+            v = m.group(1) if m else ""
+    return v if VID_RE.match(v or "") else None
+
+
+def resolver_stream(vid, forzar=False):
+    ahora = time.time()
+    with CANDADO_STREAM:
+        s = STREAMS.get(vid)
+        if s and not forzar and s["vence"] > ahora + 120:
+            return s
+    opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+                "js_runtimes": JS, "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"}
+    with yt_dlp.YoutubeDL(opciones) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False) or {}
+    url = info.get("url")
+    if not url:
+        raise RuntimeError("No encontré el audio de esa canción.")
+    vence = (parse_qs(urlparse(url).query).get("expire") or [""])[0]
+    vence = int(vence) if vence.isdigit() else ahora + 3 * 3600
+    ext = info.get("ext") or ""
+    s = {"url": url, "cabeceras": dict(info.get("http_headers") or {}),
+         "tipo": {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm", "mp3": "audio/mpeg"}.get(ext, "audio/mp4"),
+         "vence": min(vence, ahora + 5 * 3600), "titulo": info.get("title") or "", "duracion": info.get("duration") or 0}
+    with CANDADO_STREAM:
+        STREAMS[vid] = s
+        if len(STREAMS) > 400:
+            for k in sorted(STREAMS, key=lambda k: STREAMS[k]["vence"])[:100]:
+                STREAMS.pop(k, None)
+    return s
+
+
+def preparar_escucha(datos):
+    """Encuentra el video de YouTube de una canción y deja listo su audio. Devuelve {vid}."""
+    cancion = limpiar_cancion(datos.get("cancion"))
+    if cancion:
+        clave = _norm(" ".join(cancion["artistas"])) + "|" + _norm(cancion["titulo"])
+        with CANDADO_STREAM:
+            vid = ELEGIDOS.get(clave)
+        if not vid:
+            vid = vid_de(buscar_en_youtube(cancion))
+            if vid:
+                with CANDADO_STREAM:
+                    ELEGIDOS[clave] = vid
+    else:
+        vid = vid_de(str(datos.get("url") or ""))
+    if not vid:
+        raise RuntimeError("No encontré esa canción en YouTube.")
+    resolver_stream(vid)
+    return {"vid": vid}
+
+
+def _de_deezer(t):
+    alb = t.get("album") or {}
+    art = (t.get("artist") or {}).get("name") or ""
+    if not t.get("title") or not art:
+        return None
+    return {"titulo": t["title"], "artistas": [art], "album": alb.get("title") or "", "genero": "",
+            "duracion": int(t.get("duration") or 0),
+            "portada": alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium") or "",
+            "album_deezer": alb.get("id") if isinstance(alb.get("id"), int) else None}
+
+
+def relacionadas(semilla, excluir=(), vid=None):
+    """Canciones que siguen bien después de la semilla: su radio de Deezer (artistas y estilo parecidos)
+    con algunas del mismo artista. Si no hay artista, el "Mix" de YouTube de ese video."""
+    vistos = set(excluir)
+    artista = ((semilla or {}).get("artistas") or [""])[0]
+    titulo = (semilla or {}).get("titulo") or ""
+    vistos.add(_norm(artista) + "|" + _norm(titulo))
+    radio, propias = [], []
+    if artista:
+        try:
+            arts = _json_de("https://api.deezer.com/search/artist?" + urlencode({"q": artista, "limit": 3})).get("data") or []
+            a = next((x for x in arts if _norm(x.get("name")) == _norm(artista)), arts[0] if arts else None)
+            if a:
+                radio = [_de_deezer(t) for t in _json_de(f"https://api.deezer.com/artist/{a['id']}/radio?limit=50").get("data") or []]
+                propias = [_de_deezer(t) for t in _json_de(f"https://api.deezer.com/artist/{a['id']}/top?limit=15").get("data") or []]
+        except Exception:
+            pass
+    import random
+    random.shuffle(propias)
+    salida, n_art = [], {}
+    fuentes = [x for x in radio if x]
+    propias = [x for x in propias if x]
+    while (fuentes or propias) and len(salida) < 20:
+        # una del mismo artista cada cuatro, para que la radio fluya sin repetirse
+        tomar = propias.pop(0) if propias and (len(salida) % 4 == 3 or not fuentes) else (fuentes.pop(0) if fuentes else propias.pop(0))
+        k = _norm(tomar["artistas"][0]) + "|" + _norm(re.sub(r"\(.*?\)|\[.*?\]", "", tomar["titulo"]))
+        if k in vistos or n_art.get(_norm(tomar["artistas"][0]), 0) >= 3:
+            continue
+        vistos.add(k)
+        n_art[_norm(tomar["artistas"][0])] = n_art.get(_norm(tomar["artistas"][0]), 0) + 1
+        salida.append(tomar)
+    if len(salida) < 5 and vid and VID_RE.match(vid):
+        try:
+            opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+                        "js_runtimes": JS, "playlistend": 30}
+            with yt_dlp.YoutubeDL(opciones) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", download=False) or {}
+            for e in info.get("entries") or []:
+                if not e or not e.get("id") or e["id"] == vid:
+                    continue
+                k = "yt|" + e["id"]
+                if k in vistos:
+                    continue
+                vistos.add(k)
+                salida.append({"url": f"https://www.youtube.com/watch?v={e['id']}", "titulo": e.get("title") or "",
+                               "canal": e.get("channel") or e.get("uploader") or "", "duracion": int(e.get("duration") or 0),
+                               "miniatura": f"https://i.ytimg.com/vi/{e['id']}/hqdefault.jpg"})
+        except Exception:
+            pass
+    return salida
+
+
+def miniatura_cuadrada(vid):
+    """La imagen del video de YouTube, recortada al centro como portada cuadrada."""
+    for nombre in ("maxresdefault", "sddefault", "hqdefault"):
+        try:
+            img = _bajar_bytes(f"https://i.ytimg.com/vi/{vid}/{nombre}.jpg")
+        except Exception:
+            continue
+        if img[:3] != b"\xff\xd8\xff" or len(img) < 3000:
+            continue
+        if not FFMPEG:
+            return img
+        with tempfile.TemporaryDirectory() as d:
+            ent, sal = os.path.join(d, "a.jpg"), os.path.join(d, "b.jpg")
+            with open(ent, "wb") as f:
+                f.write(img)
+            lado = "if(gt(iw/ih\\,1.5)\\,ih\\,iw*9/16)"
+            try:
+                subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", ent, "-vf",
+                                f"crop={lado}:{lado},scale=600:600", "-q:v", "3", sal],
+                               check=True, timeout=30, stdin=subprocess.DEVNULL,
+                               creationflags=0x08000000 if platform.system() == "Windows" else 0)
+                with open(sal, "rb") as f:
+                    return f.read()
+            except Exception:
+                return img
+    return None
+
+
+# ---------------- Apple Music (enlaces públicos) ----------------
+APPLE_RE = re.compile(r"https?://(?:geo\.)?music\.apple\.com/(?:([a-z]{2})/)?(album|playlist|song)/(?:[^/?#\s]+/)?([A-Za-z0-9.\-]+)", re.I)
+
+
+def _de_itunes(r):
+    if r.get("wrapperType") != "track" or r.get("kind") not in (None, "song", "music-video"):
+        return None
+    return {"titulo": r.get("trackName") or "", "artistas": [r["artistName"]] if r.get("artistName") else [],
+            "album": r.get("collectionName") or "", "genero": r.get("primaryGenreName") or "",
+            "duracion": int((r.get("trackTimeMillis") or 0) / 1000),
+            "portada": (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"), "album_deezer": None}
+
+
+def _itunes_ids(ids, pais):
+    salida = {}
+    for i in range(0, len(ids), 150):
+        trozo = ids[i:i + 150]
+        try:
+            for r in _json_de("https://itunes.apple.com/lookup?" + urlencode(
+                    {"id": ",".join(trozo), "country": pais, "entity": "song"})).get("results") or []:
+                c = _de_itunes(r)
+                if c and c["titulo"]:
+                    salida[str(r.get("trackId"))] = c
+        except Exception:
+            continue
+    return salida
+
+
+def lista_apple(url):
+    """Devuelve (nombre de la lista o None si es una sola canción, [canciones])."""
+    m = APPLE_RE.search(url)
+    if not m:
+        raise RuntimeError("Ese enlace de Apple Music no es de una canción, álbum ni playlist.")
+    pais, tipo, ident = (m.group(1) or "us").lower(), m.group(2).lower(), m.group(3)
+    unica = re.search(r"[?&]i=(\d+)", url)
+    if tipo == "song" or unica:
+        tid = unica.group(1) if unica else ident
+        c = _itunes_ids([tid], pais).get(tid)
+        if not c:
+            raise RuntimeError("No pude leer esa canción de Apple Music.")
+        return None, [c]
+    if tipo == "album":
+        res = _json_de("https://itunes.apple.com/lookup?" + urlencode({"id": ident, "entity": "song", "country": pais})).get("results") or []
+        nombre = next((r.get("collectionName") for r in res if r.get("wrapperType") == "collection"), None) or "Álbum de Apple Music"
+        canciones = [c for c in (_de_itunes(r) for r in res) if c and c["titulo"]]
+        if not canciones:
+            raise RuntimeError("No pude leer ese álbum de Apple Music.")
+        return nombre, canciones[:MAX_LISTA]
+    html = _bajar_texto(url)
+    nombre = re.sub(r"\s*(-\s*(Playlist|Lista)\s*)?(-|–|on|en)\s*Apple\s*Music\s*$", "", _meta(html, "og:title"), flags=re.I) or "Playlist de Apple Music"
+    ids = list(dict.fromkeys(re.findall(r"music\.apple\.com/[a-z]{2}/song/[^\"'/?\s]+/(\d+)", html)
+                             + re.findall(r"/album/[^\"'?\s]+\?i=(\d+)", html)))
+    canciones = []
+    if ids:
+        datos = _itunes_ids(ids[:MAX_LISTA], pais)
+        canciones = [datos[i] for i in ids if i in datos]
+    if not canciones:  # plan B: los datos que trae la página
+        m2 = re.search(r'<script[^>]+id="serialized-server-data"[^>]*>(.*?)</script>', html, re.S)
+        vistos = set()
+
+        def recorrer(x):
+            if isinstance(x, dict):
+                if isinstance(x.get("title"), str) and isinstance(x.get("artistName"), str) and (
+                        "duration" in x or "trackNumber" in x or x.get("contentDescriptor")):
+                    k = (x["artistName"], x["title"])
+                    if k not in vistos:
+                        vistos.add(k)
+                        canciones.append({"titulo": x["title"], "artistas": [x["artistName"]], "album": "",
+                                          "genero": "", "duracion": int((x.get("duration") or 0) / 1000),
+                                          "portada": "", "album_deezer": None})
+                for v in x.values():
+                    recorrer(v)
+            elif isinstance(x, list):
+                for v in x:
+                    recorrer(v)
+        if m2:
+            try:
+                import html as h
+                recorrer(json.loads(h.unescape(m2.group(1))))
+            except Exception:
+                pass
+    if not canciones:
+        raise RuntimeError("No pude leer esa playlist de Apple Music. Revisa que sea pública.")
+    return nombre, canciones[:MAX_LISTA]
+
+
+def ya_en_biblioteca(cancion):
+    """Si la canción ya está en la biblioteca, su id (para no descargarla dos veces)."""
+    t = _norm(re.sub(r"\(.*?\)|\[.*?\]", "", cancion["titulo"]))
+    a = _norm((cancion.get("artistas") or [""])[0])
+    if not t:
+        return None
+    with BIB.candado:
+        for cid, c in BIB.canciones.items():
+            if _norm(re.sub(r"\(.*?\)|\[.*?\]", "", c["titulo"])) == t and (not a or a in _norm(c["artista"])):
+                return cid
+    return None
+
+
 LOTES = {}
 CANDADO = threading.Lock()
 COLA = queue.Queue()
@@ -216,6 +500,8 @@ MAX_LISTA = 500
 
 def es_lista_youtube(url):
     """Una playlist si el enlace es /playlist?list=..., o si sólo trae list= sin video."""
+    if re.search(r"music\.youtube\.com/browse/(MPREb|VL)", url, re.I):  # álbum o playlist de YouTube Music
+        return True
     if not YT_LISTA_RE.search(url):
         return False
     q = urlparse(url)
@@ -387,9 +673,14 @@ def buscar(q):
     return resultado
 
 
-def nuevo_item(url, titulo="", grupo=None):
-    return {"url": url, "titulo": titulo, "estado": "en cola", "progreso": 0.0,
-            "archivo": "", "error": "", "id": "", "grupo": grupo}
+def nuevo_item(url, titulo="", grupo=None, cancion=None):
+    it = {"url": url, "titulo": titulo, "estado": "en cola", "progreso": 0.0,
+          "archivo": "", "error": "", "id": "", "grupo": grupo}
+    if cancion:
+        it["cancion"] = cancion
+        it["titulo"] = titulo or ((", ".join(cancion["artistas"]) + " - " if cancion["artistas"] else "") + cancion["titulo"])
+        it["portada"] = cancion.get("portada") or ""
+    return it
 
 
 def procesar(lote):
@@ -401,14 +692,22 @@ def procesar(lote):
         item = items[i]
         url = item["url"]
         sl = SPOTIFY_LISTA_RE.search(url)
-        if sl or es_lista_youtube(url):
+        ap = None if item.get("cancion") else APPLE_RE.search(url)
+        if sl or ap or (not item.get("cancion") and es_lista_youtube(url)):
             item["estado"] = "leyendo la playlist"
             try:
-                nombre, pistas = lista_spotify(sl.group(1).lower(), sl.group(2)) if sl else lista_youtube(url)
+                if ap:
+                    nombre, canciones = lista_apple(url)
+                    if nombre is None:  # una sola canción de Apple Music
+                        items[i] = nuevo_item(url, "", item.get("grupo"), canciones[0])
+                        continue
+                    pistas = [{"url": url, "titulo": "", "cancion": c} for c in canciones]
+                else:
+                    nombre, pistas = lista_spotify(sl.group(1).lower(), sl.group(2)) if sl else lista_youtube(url)
                 g = len(lote["listas"])
                 pl = BIB.guardar_playlist({"nombre": nombre, "canciones": []})
                 lote["listas"].append({"nombre": nombre, "url": url, "playlist": pl["id"]})
-                nuevos = [nuevo_item(p["url"], p["titulo"], g) for p in pistas]
+                nuevos = [nuevo_item(p["url"], p["titulo"], g, p.get("cancion")) for p in pistas]
                 items[i:i + 1] = nuevos
                 continue
             except Exception as e:  # noqa: BLE001
@@ -421,11 +720,17 @@ def procesar(lote):
     # completar en la biblioteca las playlists que venían de YouTube o Spotify, en su orden original
     BIB.escanear()
     for g, lista in enumerate(lote["listas"]):
+        if lista.get("fija"):  # playlist que ya existía: solo se le agregaron canciones
+            continue
         ids = [it["id"] for it in items if it.get("grupo") == g and it["estado"] == "listo" and it["id"]]
         try:
             BIB.guardar_playlist({"canciones": list(dict.fromkeys(ids))}, lista["playlist"])
         except KeyError:
             pass
+    try:
+        carpeta.rmdir()  # si todo ya estaba en la biblioteca, no dejar una carpeta vacía
+    except OSError:
+        pass
     ok = sum(1 for it in items if it["estado"] == "listo")
     lote["estado"] = "terminado"
     lote["resumen"] = f"{ok} de {len(items)} audios listos"
@@ -447,6 +752,15 @@ def descargar(lote, item, carpeta):
     cancion = item.get("cancion")
     sp = None if cancion else SPOTIFY_RE.search(url)
     plantilla = "%(title).150B.%(ext)s"
+    if cancion and lote.get("saltar_existentes", True):
+        try:
+            existente = ya_en_biblioteca(cancion)
+        except Exception:
+            existente = None
+        if existente:
+            item.update(estado="listo", progreso=1.0, id=existente, ya_estaba=True)
+            _a_su_playlist(lote, item)
+            return
     if cancion:
         try:
             item["estado"] = "buscando la canción"
@@ -544,21 +858,51 @@ def descargar(lote, item, carpeta):
                     pass
         item["archivo"] = os.path.basename(ruta)
         item["id"] = id_de_rel(os.path.relpath(ruta, DESTINO))
+        _asegurar_portada(item["id"], ruta, (info or {}).get("id") if "youtube" in str((info or {}).get("extractor") or "").lower() else vid_de(url))
+        item["portada"] = True
         item["progreso"] = 1.0
         item["estado"] = "listo"
-        try:
-            BIB.escanear()
-            g = item.get("grupo")
-            if g is not None and g < len(lote["listas"]) and lote["listas"][g].get("playlist"):
-                pid = lote["listas"][g]["playlist"]
-                pl = next((p for p in BIB.lista_playlists() if p["id"] == pid), None)
-                if pl is not None and item["id"] not in pl["canciones"]:
-                    BIB.guardar_playlist({"canciones": pl["canciones"] + [item["id"]]}, pid)
-        except Exception:
-            pass
+        _a_su_playlist(lote, item)
     except Exception as e:  # noqa: BLE001
         item["estado"] = "error"
         item["error"] = mensaje_error(e)
+
+
+def _asegurar_portada(cid, ruta, vid):
+    """Toda canción descargada queda con portada: la del álbum (iTunes) o, si no hay, la imagen del video."""
+    try:
+        BIB.escanear()
+        c = BIB.canciones.get(cid)
+        if not c or c["portada"]:
+            return
+        try:
+            BIB.enriquecer(cid)
+            with BIB.candado:
+                BIB.db.setdefault(cid, {})["buscado2"] = True
+        except Exception:
+            pass
+        BIB.escanear()
+        c = BIB.canciones.get(cid)
+        if c and not c["portada"] and vid:
+            img = miniatura_cuadrada(vid)
+            if img:
+                BIB.escribir_etiquetas(ruta, portada=img, mime="image/jpeg")
+                BIB.escanear()
+    except Exception:
+        pass
+
+
+def _a_su_playlist(lote, item):
+    try:
+        BIB.escanear()
+        g = item.get("grupo")
+        if g is not None and g < len(lote["listas"]) and lote["listas"][g].get("playlist"):
+            pid = lote["listas"][g]["playlist"]
+            pl = next((p for p in BIB.lista_playlists() if p["id"] == pid), None)
+            if pl is not None and item["id"] not in pl["canciones"]:
+                BIB.guardar_playlist({"canciones": pl["canciones"] + [item["id"]]}, pid)
+    except Exception:
+        pass
 
 
 def trabajador():
@@ -593,7 +937,7 @@ def separar_urls(texto):
         if re.match(r"^spotify:(track|playlist|album):", parte, re.I):
             pass
         elif not re.match(r"^https?://", parte, re.I):
-            if re.match(r"^(www\.|m\.|music\.)?(youtube\.com|youtu\.be|open\.spotify\.com)/", parte, re.I):
+            if re.match(r"^(www\.|m\.|music\.)?(youtube\.com|youtu\.be|open\.spotify\.com|apple\.com)/", parte, re.I):
                 parte = "https://" + parte
             else:
                 continue
@@ -735,7 +1079,75 @@ class Manejador(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def _stream(self, vid):
+        import urllib.error
+        import urllib.request
+        rango = self.headers.get("Range")
+        resp = s = None
+        for intento in range(2):
+            try:
+                s = resolver_stream(vid, forzar=intento > 0)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": mensaje_error(e)}, 502)
+            h = dict(s["cabeceras"])
+            if rango:
+                h["Range"] = rango
+            try:
+                resp = urllib.request.urlopen(urllib.request.Request(s["url"], headers=h), timeout=30)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 416:
+                    return self._cabeceras(416, "text/plain", 0)
+                if intento == 0 and e.code in (403, 404, 410):
+                    continue
+                return self._json({"error": f"YouTube no entregó el audio ({e.code})."}, 502)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": mensaje_error(e)}, 502)
+        if resp is None:
+            return self._json({"error": "YouTube no entregó el audio."}, 502)
+        with resp:
+            self.send_response(resp.status)
+            self.send_header("Content-Type", s["tipo"])
+            self.send_header("Accept-Ranges", "bytes")
+            for k in ("Content-Length", "Content-Range"):
+                if resp.headers.get(k):
+                    self.send_header(k, resp.headers[k])
+            if not resp.headers.get("Content-Length"):
+                self.close_connection = True
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                trozo = resp.read(64 * 1024)
+                if not trozo:
+                    break
+                self.wfile.write(trozo)
+
+    def _consulta(self, k):
+        return (parse_qs(urlparse(self.path).query).get(k) or [""])[0]
+
     def _get(self, ruta):
+        if ruta == "/api/info" and getattr(self, "remoto", False):
+            return self._json({"ok": True, "app": "Yureval", "remoto": True})
+        m = re.fullmatch(r"/api/stream/([A-Za-z0-9_-]{11})", ruta)
+        if m:
+            return self._stream(m.group(1))
+        m = re.fullmatch(r"/api/cancion/([0-9a-f]{16})", ruta)
+        if m:
+            BIB.escanear()
+            with BIB.candado:
+                c = BIB.canciones.get(m.group(1))
+                c = {k: v for k, v in c.items() if k != "ruta"} if c else None
+            return self._json(c) if c else self._json({"error": "No existe"}, 404)
+        m = re.fullmatch(r"/api/playlists/([0-9a-f]{12})/portada", ruta)
+        if m:
+            datos, mime = BIB.portada_playlist(m.group(1))
+            if not datos:
+                return self._json({"error": "Sin portada"}, 404)
+            self._cabeceras(200, mime, len(datos), {"Cache-Control": "max-age=60"})
+            return self.wfile.write(datos)
+        if ruta == "/api/remoto":
+            return self._json(dict(TUNEL.info() if TUNEL else {"estado": "apagado", "codigo": CODIGO},
+                                   app_celular=APP_CELULAR))
         if ruta == "/api/info":
             ip = ip_local()
             return self._json({"ok": True, "app": "Yureval", "carpeta": str(DESTINO),
@@ -777,7 +1189,7 @@ class Manejador(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/lote/([0-9a-f]{12})", ruta)
         if m:
             lote = self._lote(m.group(1))
-            return self._json(lote) if lote else self._json({"error": "No existe"}, 404)
+            return self._json(resumen_lote(lote)) if lote else self._json({"error": "No existe"}, 404)
         m = re.fullmatch(r"/api/lote/([0-9a-f]{12})/zip", ruta)
         if m:
             return self._zip(m.group(1))
@@ -831,6 +1243,9 @@ class Manejador(BaseHTTPRequestHandler):
             if m:
                 BIB.borrar_playlist(m.group(1))
                 return self._json({"ok": True})
+            m = re.fullmatch(r"/api/playlists/([0-9a-f]{12})/portada", ruta)
+            if m:
+                return self._json(BIB.quitar_portada_playlist(m.group(1)))
         except KeyError:
             return self._json({"error": "No existe"}, 404)
         except OSError as e:
@@ -840,7 +1255,52 @@ class Manejador(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._origen_ok():
             return self._json({"error": "No permitido"}, 403)
-        ruta = urlparse(self.path).path
+        try:
+            return self._post(urlparse(self.path).path)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _crudo(self, maximo):
+        largo = int(self.headers.get("Content-Length") or 0)
+        if largo <= 0 or largo > maximo:
+            return None
+        return self.rfile.read(largo)
+
+    def _post(self, ruta):
+        m = re.fullmatch(r"/api/playlists/([0-9a-f]{12})/portada", ruta)
+        if m:
+            img = self._crudo(12_000_000)
+            if img is None:
+                return self._json({"error": "La imagen está vacía o pesa más de 12 MB."}, 400)
+            try:
+                return self._json(BIB.poner_portada_playlist(m.group(1), img))
+            except KeyError:
+                return self._json({"error": "No existe esa playlist"}, 404)
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
+        if ruta == "/api/migrar/leer":
+            datos = self._crudo(400_000_000)
+            if datos is None:
+                return self._json({"error": "El archivo está vacío o es demasiado grande."}, 400)
+            nombre = unquote(self.headers.get("X-Nombre") or "lista.txt")
+            try:
+                listas = migrar.leer(nombre, datos)
+            except Exception:  # noqa: BLE001
+                listas = []
+            if not listas:
+                return self._json({"error": f"No encontré canciones en “{nombre}”. Revisa que sea el archivo que exporta "
+                                            "Spotify, Apple Music o YouTube Music."}, 400)
+            token = uuid.uuid4().hex[:12]
+            with CANDADO:
+                MIGRACIONES[token] = listas
+                for k in list(MIGRACIONES)[:-20]:
+                    MIGRACIONES.pop(k, None)
+            def ejemplo(c):
+                return c.get("titulo") or c.get("url") if "url" in c else (
+                    (", ".join(c["artistas"]) + " - " if c["artistas"] else "") + c["titulo"])
+            return self._json({"token": token, "listas": [
+                {"nombre": l["nombre"], "total": len(l["canciones"]),
+                 "ejemplos": [ejemplo(c) for c in l["canciones"][:4]]} for l in listas]})
         if ruta == "/api/subir":
             largo = int(self.headers.get("Content-Length") or 0)
             if largo <= 0 or largo > 1_500_000_000:
@@ -854,6 +1314,44 @@ class Manejador(BaseHTTPRequestHandler):
         if datos is None:
             return self._json({"error": "Datos inválidos"}, 400)
         try:
+            if ruta == "/api/escuchar":
+                return self._json(preparar_escucha(datos))
+            if ruta == "/api/relacionadas":
+                sem = limpiar_cancion(datos.get("cancion")) or {}
+                excl = [str(x)[:300] for x in (datos.get("excluir") or [])][:500]
+                vid = str(datos.get("vid") or "")
+                return self._json({"canciones": relacionadas(sem, excl, vid if VID_RE.match(vid) else None)})
+            if ruta == "/api/migrar":
+                with CANDADO:
+                    listas = MIGRACIONES.get(str(datos.get("token") or ""))
+                if not listas:
+                    return self._json({"error": "Vuelve a elegir el archivo."}, 400)
+                elegidas = [i for i in datos.get("elegidas") or [] if isinstance(i, int) and 0 <= i < len(listas)]
+                if not elegidas:
+                    return self._json({"error": "Elige al menos una lista."}, 400)
+                kbps = str(datos.get("kbps", "320"))
+                kbps = kbps if kbps in BITRATES else "320"
+                items, lst = [], []
+                for i in elegidas:
+                    l = listas[i]
+                    pl = BIB.guardar_playlist({"nombre": l["nombre"], "canciones": []})
+                    g = len(lst)
+                    lst.append({"nombre": l["nombre"], "playlist": pl["id"]})
+                    for c in l["canciones"]:
+                        if len(items) >= 5000:
+                            break
+                        if "url" in c:
+                            items.append(nuevo_item(c["url"], c.get("titulo") or "", g))
+                        else:
+                            cc = limpiar_cancion(c)
+                            if cc:
+                                items.append(nuevo_item("cancion:" + cc["titulo"], "", g, cc))
+                if not items:
+                    return self._json({"error": "Esas listas no tienen canciones."}, 400)
+                lote = nuevo_lote(None, kbps, items=items, listas=lst, prefijo="Migración")
+                return self._json(resumen_lote(lote))
+            if ruta == "/api/remoto/nuevo-codigo":
+                return self._json(cambiar_codigo())
             if ruta == "/api/lote":
                 urls = separar_urls(datos.get("enlaces", ""))
                 if not urls:
@@ -867,19 +1365,28 @@ class Manejador(BaseHTTPRequestHandler):
             if ruta == "/api/descargar":
                 kbps = str(datos.get("kbps", "320"))
                 kbps = kbps if kbps in BITRATES else "320"
-                c = datos.get("cancion")
-                if isinstance(c, dict) and isinstance(c.get("titulo"), str) and c["titulo"].strip():
-                    cancion = {"titulo": c["titulo"].strip()[:200],
-                               "artistas": [str(a)[:120] for a in (c.get("artistas") or []) if a][:5],
-                               "album": str(c.get("album") or "")[:200], "genero": str(c.get("genero") or "")[:80],
-                               "duracion": int(c.get("duracion") or 0), "portada": str(c.get("portada") or "")[:500],
-                               "album_deezer": c.get("album_deezer") if isinstance(c.get("album_deezer"), int) else None}
-                    lote = nuevo_lote(["cancion:" + cancion["titulo"]], kbps, cancion=cancion)
-                    return self._json(lote)
-                urls = separar_urls(str(datos.get("url", "")))
-                if not urls:
-                    return self._json({"error": "Falta la canción o el enlace."}, 400)
-                return self._json(nuevo_lote(urls[:1], kbps))
+                listas = []
+                if not getattr(self, "remoto", False):
+                    nueva = str(datos.get("nueva") or "").strip()
+                    pid = str(datos.get("playlist") or "")
+                    pl = None
+                    if nueva:
+                        pl = BIB.guardar_playlist({"nombre": nueva[:120], "canciones": []})
+                    elif re.fullmatch(r"[0-9a-f]{12}", pid):
+                        pl = next((p for p in BIB.lista_playlists() if p["id"] == pid), None)
+                        if not pl:
+                            return self._json({"error": "Esa playlist ya no existe."}, 404)
+                    if pl:
+                        listas = [{"nombre": pl["nombre"], "playlist": pl["id"], "fija": True}]
+                cancion = limpiar_cancion(datos.get("cancion"))
+                if cancion:
+                    items = [nuevo_item("cancion:" + cancion["titulo"], "", 0 if listas else None, cancion)]
+                else:
+                    urls = separar_urls(str(datos.get("url", "")))
+                    if not urls:
+                        return self._json({"error": "Falta la canción o el enlace."}, 400)
+                    items = [nuevo_item(urls[0], "", 0 if listas else None)]
+                return self._json(nuevo_lote(None, kbps, items=items, listas=listas))
             m = re.fullmatch(r"/api/lote/([0-9a-f]{12})/abrir", ruta)
             if m:
                 lote = self._lote(m.group(1))
@@ -911,22 +1418,127 @@ class Manejador(BaseHTTPRequestHandler):
         return self._json({"error": "No encontrado"}, 404)
 
 
-def nuevo_lote(urls, kbps, cancion=None):
+def nuevo_lote(urls, kbps, cancion=None, items=None, listas=None, prefijo="Descargas"):
     momento = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
-    carpeta = DESTINO / f"Descargas {momento}"
+    carpeta = DESTINO / f"{prefijo} {momento}"
     n = 2
     while carpeta.exists():
-        carpeta = DESTINO / f"Descargas {momento} ({n})"
+        carpeta = DESTINO / f"{prefijo} {momento} ({n})"
         n += 1
     carpeta.mkdir(parents=True, exist_ok=True)
     lote = {"id": uuid.uuid4().hex[:12], "carpeta": str(carpeta), "kbps": kbps,
-            "estado": "en cola", "listas": [], "items": [nuevo_item(u) for u in urls]}
+            "estado": "en cola", "listas": listas or [], "items": items or [nuevo_item(u) for u in urls]}
     if cancion:
-        lote["items"][0]["cancion"] = cancion
+        lote["items"][0] = nuevo_item(lote["items"][0]["url"], "", None, cancion)
     with CANDADO:
         LOTES[lote["id"]] = lote
     COLA.put(lote["id"])
     return lote
+
+
+def resumen_lote(lote):
+    """El lote sin los datos internos de cada canción (las migraciones pueden traer miles)."""
+    return dict(lote, items=[{k: v for k, v in it.items() if k != "cancion"} for it in lote["items"]])
+
+
+MIGRACIONES = {}
+
+# ---------------- acceso del celular por internet ----------------
+REMOTO_GET = re.compile(r"^/api/(info|buscar|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
+                        r"portada/[0-9a-f]{16}|cancion/[0-9a-f]{16}|lote/[0-9a-f]{12}|playlists/[0-9a-f]{12}/portada)$")
+REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar)$")
+CODIGO = ""
+TUNEL = None
+FALLOS = []
+
+
+def _limpio(c):
+    return re.sub(r"[^A-Z0-9]", "", str(c or "").upper())
+
+
+def leer_codigo():
+    ruta = DESTINO / ".yureval-codigo"
+    try:
+        c = ruta.read_text().strip()
+        if len(_limpio(c)) == 12:
+            return c
+    except OSError:
+        pass
+    c = nuevo_codigo()
+    try:
+        ruta.write_text(c)
+    except OSError:
+        pass
+    return c
+
+
+def cambiar_codigo():
+    global CODIGO
+    CODIGO = nuevo_codigo()
+    try:
+        (DESTINO / ".yureval-codigo").write_text(CODIGO)
+    except OSError:
+        pass
+    if TUNEL:
+        TUNEL.codigo = CODIGO
+        if TUNEL.url:
+            TUNEL._publicar()
+    return TUNEL.info() if TUNEL else {"codigo": CODIGO}
+
+
+class ManejadorRemoto(Manejador):
+    """Atiende al celular por el túnel: solo buscar, escuchar y descargar, y siempre con el código."""
+    remoto = True
+
+    def _local(self):
+        return False
+
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range")
+        super().end_headers()
+
+    def _clave_ok(self):
+        import secrets as _s
+        ok = _s.compare_digest(_limpio(self._consulta("k")).encode(), _limpio(CODIGO).encode())
+        if not ok:
+            ahora = time.time()
+            FALLOS[:] = [t for t in FALLOS if t > ahora - 600] + [ahora]
+            time.sleep(min(3.0, 0.3 * len(FALLOS)))
+        return ok
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.end_headers()
+
+    def do_GET(self):
+        ruta = unquote(urlparse(self.path).path)
+        if not REMOTO_GET.match(ruta):
+            return self._json({"error": "No disponible"}, 404)
+        if not self._clave_ok():
+            return self._json({"error": "El código de conexión no es correcto."}, 403)
+        try:
+            return self._get(ruta)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def do_POST(self):
+        ruta = urlparse(self.path).path
+        if not REMOTO_POST.match(ruta):
+            return self._json({"error": "No disponible"}, 404)
+        if not self._clave_ok():
+            return self._json({"error": "El código de conexión no es correcto."}, 403)
+        try:
+            return self._post(ruta)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def do_DELETE(self):
+        return self._json({"error": "No disponible"}, 404)
 
 
 APP_CELULAR = os.environ.get("YUREVAL_APP_CELULAR", "https://aldeano-script.github.io/Yureval/")
@@ -953,10 +1565,24 @@ def clave_red():
     return c
 
 
+def iniciar_remoto():
+    """Puerto solo para el celular (en esta computadora) y el túnel seguro de internet hacia él."""
+    global TUNEL
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ManejadorRemoto)
+    except OSError:
+        return
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    TUNEL = Tunel(AQUI / ".herramientas", srv.server_address[1], CODIGO, AGENTE)
+    TUNEL.iniciar()
+
+
 def main():
-    global BIB, PUERTO_REAL, CLAVE
+    global BIB, PUERTO_REAL, CLAVE, CODIGO
     DESTINO.mkdir(parents=True, exist_ok=True)
     CLAVE = clave_red()
+    CODIGO = leer_codigo()
     BIB = Biblioteca(DESTINO)
     threading.Thread(target=BIB.escanear, daemon=True).start()
     for _ in range(2):  # dos descargas a la vez: una canción suelta no espera a una playlist larga
@@ -973,6 +1599,8 @@ def main():
         sys.exit("No encontré un puerto libre para abrir Yureval.")
     servidor.daemon_threads = True
     PUERTO_REAL = servidor.server_address[1]
+    if os.environ.get("YUREVAL_SIN_TUNEL") != "1":
+        iniciar_remoto()
     url = f"http://127.0.0.1:{PUERTO_REAL}/"
     print("")
     print("  Yureval está abierto en: " + url)
