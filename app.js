@@ -178,6 +178,22 @@ const Local = {
     return this.urlAudio;
   },
   portada(c) { return c.portada ? this.blobUrl('portadas', c.id) : null; },
+  mini(c) {
+    const k = 'portadasm:' + c.id;
+    if (this.urls.has(k)) return this.urls.get(k);
+    const p = (async () => {
+      let b = await this.enMemoria('portadas', 'm:' + c.id).catch(() => null);
+      if (!b) {
+        const full = await this.enMemoria('portadas', c.id); if (!full) { this.urls.delete(k); return null; }
+        b = await achicar(full, 200);
+        if (!b) return URL.createObjectURL(full);
+        try { await this.tx('portadas', 'readwrite', s => s.put(b, 'm:' + c.id)); } catch (e) {}
+      }
+      return URL.createObjectURL(b);
+    })().catch(() => { this.urls.delete(k); return null; });
+    this.urls.set(k, p);
+    return p;
+  },
   olvidar(store, id) { const k = store + id; const v = this.urls.get(k); this.urls.delete(k); if (v && v.then) v.then(u => { if (u) setTimeout(() => URL.revokeObjectURL(u), 60000); }).catch(() => {}); },
   blobUrl(store, id) {
     const k = store + id;
@@ -193,6 +209,7 @@ const Local = {
   },
   async eliminar(id) {
     for (const st of ['canciones', 'audio', 'portadas']) await this.tx(st, 'readwrite', s => s.delete(id));
+    await this.tx('portadas', 'readwrite', s => s.delete('m:' + id)).catch(() => {});
     for (const p of await this.playlists()) if (p.canciones.includes(id)) { p.canciones = p.canciones.filter(x => x !== id); await this.guardarPlaylist(p); }
   },
   playlists() { return this.todos('playlists').then(p => p.sort((a, b) => a.creada - b.creada)); },
@@ -237,6 +254,7 @@ const Local = {
     }
     if (!cambio.size) return [];
     for (const id of cambio.keys()) for (const st of ['canciones', 'audio', 'portadas']) await this.tx(st, 'readwrite', s => s.delete(id));
+    for (const id of cambio.keys()) await this.tx('portadas', 'readwrite', s => s.delete('m:' + id)).catch(() => {});
     for (const p of await this.playlists()) {
       const n = []; for (let x of p.canciones || []) { x = cambio.get(x) || x; if (!n.includes(x)) n.push(x); }
       if (n.join() !== (p.canciones || []).join()) { p.canciones = n; await this.tx('playlists', 'readwrite', s => s.put(p, p.id)); }
@@ -518,14 +536,38 @@ function llenarPortadas(raiz = document) {
     const u = await S.portadaPlaylist(p); if (!u) return;
     const img = new Image(); img.alt = ''; img.onload = () => el.replaceChildren(img); img.src = u;
   });
-  raiz.querySelectorAll('[data-cov]:not([data-cov=""]):not([data-ok])').forEach(async el => {
+  raiz.querySelectorAll('[data-cov]:not([data-cov=""]):not([data-ok])').forEach(el => {
     el.dataset.ok = '1';
-    const c = E.porId.get(el.dataset.cov); if (!c) return;
-    for (let intento = 0; intento < 2; intento++) {
-      const u = await turnoPortada(() => portadaDe(c, intento > 0)); if (!u) return;
-      if (await ponerImagen(el, u)) return;
-      if (S === Local) Local.olvidar('portadas', c.id);  // el enlace dejó de servir: se lee otra vez
-    }
+    // solo las que se ven (o están por verse): con cientos de canciones, cargarlas todas llenaba la memoria del iPhone
+    if (obsPortadas) obsPortadas.observe(el); else cargarPortadaEl(el);
+  });
+}
+const obsPortadas = 'IntersectionObserver' in window ? new IntersectionObserver(ents => {
+  for (const e of ents) if (e.isIntersecting) { obsPortadas.unobserve(e.target); cargarPortadaEl(e.target); }
+}, {rootMargin: '500px 0px'}) : null;
+async function cargarPortadaEl(el) {
+  const c = E.porId.get(el.dataset.cov); if (!c || !el.isConnected) return;
+  const grande = el.matches('.full > .cov');
+  for (let intento = 0; intento < 2; intento++) {
+    const u = await turnoPortada(() => portadaDe(c, intento > 0, grande)); if (!u || !el.isConnected) return;
+    if (await ponerImagen(el, u)) return;
+    if (S === Local) { Local.olvidar('portadas', c.id); Local.olvidar('portadas', 'm:' + c.id); }  // el enlace dejó de servir: se lee otra vez
+  }
+}
+/* miniatura de la portada (pocos KB): es la que se usa en listas y tarjetas del teléfono */
+function achicar(blob, px) {
+  return new Promise(ok => {
+    const u = URL.createObjectURL(blob), img = new Image();
+    img.onload = () => {
+      try {
+        const cv = document.createElement('canvas'); cv.width = cv.height = px;
+        const lado = Math.min(img.naturalWidth, img.naturalHeight) || 1;
+        cv.getContext('2d').drawImage(img, (img.naturalWidth - lado) / 2, (img.naturalHeight - lado) / 2, lado, lado, 0, 0, px, px);
+        cv.toBlob(b => { URL.revokeObjectURL(u); cv.width = cv.height = 0; ok(b); }, 'image/jpeg', 0.82);
+      } catch (e) { URL.revokeObjectURL(u); ok(null); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(u); ok(null); };
+    img.src = u;
   });
 }
 /* las portadas se leen de pocas en pocas: en iPhone, leer muchas a la vez de la base de datos falla */
@@ -536,10 +578,10 @@ async function turnoPortada(f) {
   try { return await f(); } catch (e) { return null; } finally { portadasLeyendo--; const r = portadasEspera.shift(); if (r) r(); }
 }
 const portadasPedidas = new Set();
-async function portadaDe(c, otraVez) {
+async function portadaDe(c, otraVez, grande) {
   if (c.portada) {
     for (let i = 0; i < (otraVez ? 1 : 2); i++) {
-      const u = await S.portada(c); if (u) return u;
+      const u = await (S === Local && !grande ? Local.mini(c) : S.portada(c)); if (u) return u;
       if (S === Local) { Local.olvidar('portadas', c.id); await sleep(300); }
     }
   }
@@ -552,8 +594,8 @@ async function portadaDe(c, otraVez) {
         const b = new Blob([await r.arrayBuffer()], {type: r.headers.get('content-type')});
         await Local.tx('portadas', 'readwrite', s => s.put(b, c.id));
         if (!c.portada) { c.portada = true; await Local.tx('canciones', 'readwrite', s => s.put(c, c.id)); }
-        Local.olvidar('portadas', c.id);
-        return await S.portada(c);
+        Local.olvidar('portadas', c.id); Local.olvidar('portadas', 'm:' + c.id);
+        return await (grande ? S.portada(c) : Local.mini(c));
       }
     } catch (e) {}
   }
@@ -1911,6 +1953,27 @@ async function abrirVideo(x, lista) {
   box.querySelectorAll('.vcard').forEach(b => b.onclick = () => abrirVideo(rec[+b.dataset.i], rec));
 }
 
+/* ---------------- si algo falla al abrir, se muestra (en vez de una pantalla negra) y se puede reparar ---------------- */
+let errorMostrado = false;
+function mostrarFalla(msg) {
+  if (errorMostrado) return; errorMostrado = true;
+  const d = document.createElement('div'); d.className = 'falla';
+  d.innerHTML = `<div><h2>Yureval tuvo un problema al abrir</h2><p>Tu música está a salvo. Prueba <b>Reparar</b>: vuelve a bajar la app sin borrar tus canciones.</p>` +
+    `<p class="small">Detalle: ${esc(String(msg || '').slice(0, 300))}</p><div class="row-actions"><button class="btn pri" id="f-rep">Reparar</button><button class="btn" id="f-rec">Recargar</button><button class="btn" id="f-x">Cerrar aviso</button></div></div>`;
+  document.body.append(d);
+  d.querySelector('#f-rec').onclick = () => location.reload();
+  d.querySelector('#f-x').onclick = () => d.remove();
+  d.querySelector('#f-rep').onclick = async () => {
+    try { for (const r of await navigator.serviceWorker?.getRegistrations?.() || []) await r.unregister(); } catch (e) {}
+    try { for (const k of await caches.keys()) await caches.delete(k); } catch (e) {}
+    try { localStorage.removeItem('y-player'); } catch (e) {}
+    location.reload();
+  };
+}
+addEventListener('error', e => { if (!S || $('#view')?.textContent.includes('Cargando tu música')) mostrarFalla(e.message + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : '')); });
+addEventListener('unhandledrejection', e => { if (!S || $('#view')?.textContent.includes('Cargando tu música')) mostrarFalla(e.reason?.message || e.reason); });
+setTimeout(() => { if ($('#view')?.textContent.includes('Cargando tu música')) mostrarFalla('La app tardó demasiado en abrir.'); }, 20000);
+
 /* ---------------- arranque ---------------- */
 (async () => {
   try {
@@ -1937,8 +2000,8 @@ async function abrirVideo(x, lista) {
     Reconexion.iniciar();
     conectarLaptop(localStorage.getItem('y-codigo'), true).then(ok => { if (ok && E.canciones.some(c => !c.portada) || ['buscar', 'importar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) { render(); if (P.actual()) P.pintarInfo(); } }).catch(() => {});
   }
-  await render();
-  P.restaurar();
+  try { await render(); } catch (e) { $('#view').innerHTML = '<div class="empty"><strong>No pude mostrar esta pantalla</strong>' + esc(e.message) + '</div>'; location.hash = ''; }
+  try { P.restaurar(); } catch (e) {}
   vigilar();
   if (repetidas) toast(repetidas === 1 ? 'Eliminé 1 copia repetida de una canción' : `Eliminé ${repetidas} copias repetidas de canciones`);
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) {

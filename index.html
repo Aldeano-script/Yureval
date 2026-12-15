@@ -53,6 +53,26 @@
 </div>
 <audio id="audio" preload="auto"></audio>
 <input id="file" type="file" hidden multiple>
+<script>
+/* respaldo si app.js no llega a arrancar (por ejemplo, un navegador viejo): un aviso en vez de una pantalla negra */
+window.__yErr = [];
+addEventListener('error', function (e) { window.__yErr.push((e.message || 'error') + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : '')); });
+setTimeout(function () {
+  if (document.body.dataset.modo || document.querySelector('.falla') || /no está abierto/.test((document.getElementById('view') || {}).textContent || '')) return;
+  var d = document.createElement('div'); d.className = 'falla';
+  d.innerHTML = '<div><h2>Yureval no pudo abrir</h2><p>Tu música está a salvo. Toca <b>Reparar</b> para volver a bajar la app.</p><p class="small">' +
+    (window.__yErr.join(' · ').replace(/[<>&]/g, '') || 'Sin detalles') + ' · ' + navigator.userAgent.replace(/[<>&]/g, '') + '</p>' +
+    '<p><button class="btn pri" id="f-rep2">Reparar</button></p></div>';
+  document.body.appendChild(d);
+  document.getElementById('f-rep2').onclick = function () {
+    var fin = function () { location.reload(); };
+    var p = [];
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) p.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+    if (window.caches) p.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
+    Promise.all(p).then(fin, fin);
+  };
+}, 15000);
+</script>
 <script src="vendor/qrcode.js" defer></script>
 <script src="app.js" defer></script>
 </body>

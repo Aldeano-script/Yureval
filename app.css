@@ -288,3 +288,8 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;bac
 .rel-h{margin-top:26px}
 .full .btn svg,.vplayer .btn svg,.dj .btn svg,a.btn.sm svg{width:18px;height:18px;flex:none}
 .canal .cov b{font-size:30px}
+.falla{position:fixed;inset:0;z-index:200;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:24px}
+.falla>div{max-width:440px}
+.falla .row-actions{flex-wrap:wrap;margin-top:14px}
+@supports not (height:100dvh){.app{height:100vh}}
+@supports not (background:color-mix(in srgb,red 50%,blue)){.top{background:rgba(13,12,18,.9)}}
