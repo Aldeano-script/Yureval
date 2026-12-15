@@ -377,6 +377,33 @@ class Biblioteca:
             self._guardar(self.archivo_pl, self.playlists)
         self._borrar_portadas_pl(pid)
 
+    # ---------- canciones repetidas ----------
+    def marcar_video(self, cid, vid):
+        if not vid:
+            return
+        with self.candado:
+            self.db.setdefault(cid, {})["video"] = vid
+            self._guardar(self.archivo_db, self.db)
+
+    def por_video(self, vid):
+        self.escanear()
+        with self.candado:
+            return next((cid for cid, m in self.db.items() if m.get("video") == vid and cid in self.canciones), None)
+
+    def duplicado_de(self, cid):
+        """Otra canción de la biblioteca con el mismo título, artista y duración (±4 s)."""
+        self.escanear()
+        with self.candado:
+            c = self.canciones.get(cid)
+            if not c:
+                return None
+            t, a = _norm(_limpiar_titulo(c["titulo"])), _norm(c["artista"])
+            for oid, o in self.canciones.items():
+                if oid != cid and _norm(_limpiar_titulo(o["titulo"])) == t and _norm(o["artista"]) == a \
+                        and abs((o["duracion"] or 0) - (c["duracion"] or 0)) <= 4:
+                    return oid
+        return None
+
     # ---------- portadas de playlists ----------
     def _dir_portadas(self):
         d = self.carpeta / ".yureval" / "portadas"

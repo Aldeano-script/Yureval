@@ -135,9 +135,16 @@ def buscar_en_youtube(cancion):
     consulta = f"{artista} - {cancion['titulo']}" if artista else cancion["titulo"]
     opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
                 "skip_download": True, "js_runtimes": JS}
+    primero = re.split(r"\s*(?:,|&|\bfeat\.?|\bft\.?|\bx\b)\s*", artista)[0].strip() if artista else ""
+    titulo_corto = re.sub(r"\s*[\(\[].*?[\)\]]", "", cancion["titulo"]).strip() or cancion["titulo"]
+    consultas = [f"{consulta} audio", consulta, f"{primero} {titulo_corto}".strip(), titulo_corto]
+    candidatos = []
     with yt_dlp.YoutubeDL(opciones) as ydl:
-        res = ydl.extract_info(f"ytsearch8:{consulta} audio", download=False) or {}
-    candidatos = [e for e in res.get("entries") or [] if e and (e.get("url") or e.get("id"))]
+        for q in dict.fromkeys(consultas):  # si una búsqueda no encuentra nada, prueba otra más sencilla
+            res = ydl.extract_info(f"ytsearch8:{q}", download=False) or {}
+            candidatos = [e for e in res.get("entries") or [] if e and (e.get("url") or e.get("id"))]
+            if candidatos:
+                break
     if not candidatos:
         raise RuntimeError("No encontré esa canción en YouTube.")
     objetivo = cancion["duracion"]
@@ -752,6 +759,14 @@ def descargar(lote, item, carpeta):
     cancion = item.get("cancion")
     sp = None if cancion else SPOTIFY_RE.search(url)
     plantilla = "%(title).150B.%(ext)s"
+    vid_previo = None if (cancion or sp) else vid_de(url)
+    if vid_previo:
+        existente = BIB.por_video(vid_previo)
+        if existente:
+            item.update(estado="listo", progreso=1.0, id=existente, ya_estaba=True,
+                        titulo=(BIB.canciones.get(existente) or {}).get("titulo") or item["titulo"])
+            _a_su_playlist(lote, item)
+            return
     if cancion and lote.get("saltar_existentes", True):
         try:
             existente = ya_en_biblioteca(cancion)
@@ -858,7 +873,22 @@ def descargar(lote, item, carpeta):
                     pass
         item["archivo"] = os.path.basename(ruta)
         item["id"] = id_de_rel(os.path.relpath(ruta, DESTINO))
+        vid_real = (info or {}).get("id") if "youtube" in str((info or {}).get("extractor") or "").lower() else vid_de(url)
+        if vid_real:
+            BIB.marcar_video(item["id"], vid_real)
         _asegurar_portada(item["id"], ruta, (info or {}).get("id") if "youtube" in str((info or {}).get("extractor") or "").lower() else vid_de(url))
+        if not cancion:
+            duplicado = BIB.duplicado_de(item["id"])
+            if duplicado:  # ya estaba en la biblioteca (bajada antes desde otro enlace): no guardar dos veces
+                try:
+                    os.remove(ruta)
+                except OSError:
+                    pass
+                BIB.escanear()
+                BIB.marcar_video(duplicado, vid_real)
+                item.update(estado="listo", progreso=1.0, id=duplicado, ya_estaba=True, archivo="")
+                _a_su_playlist(lote, item)
+                return
         item["portada"] = True
         item["progreso"] = 1.0
         item["estado"] = "listo"
@@ -1084,9 +1114,13 @@ class Manejador(BaseHTTPRequestHandler):
         import urllib.request
         rango = self.headers.get("Range")
         resp = s = None
-        for intento in range(2):
+        # YouTube suele negar (403) una dirección recién creada durante un par de segundos:
+        # se reintenta la misma dirección con pausas y, al final, se pide una nueva.
+        for intento in range(4):
+            if intento in (1, 2):
+                time.sleep(1.5 * intento)
             try:
-                s = resolver_stream(vid, forzar=intento > 0)
+                s = resolver_stream(vid, forzar=intento == 3)
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": mensaje_error(e)}, 502)
             h = dict(s["cabeceras"])
@@ -1098,7 +1132,7 @@ class Manejador(BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 if e.code == 416:
                     return self._cabeceras(416, "text/plain", 0)
-                if intento == 0 and e.code in (403, 404, 410):
+                if intento < 3 and e.code in (403, 404, 410):
                     continue
                 return self._json({"error": f"YouTube no entregó el audio ({e.code})."}, 502)
             except Exception as e:  # noqa: BLE001
