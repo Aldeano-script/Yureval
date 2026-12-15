@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0c12">
+<title>Yureval</title>
+<meta name="description" content="Yureval: tu música sin conexión, con playlists por género.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/favicon.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Yureval">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><img src="icons/icon-192.png" alt="">Yureval</div>
+    <nav class="nav" id="nav"></nav>
+    <h4>Tus playlists</h4>
+    <div class="pls" id="side-pls"></div>
+    <div class="foot" id="side-foot"></div>
+  </aside>
+  <main id="main">
+    <div class="top">
+      <label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="q" type="search" placeholder="Filtra tu biblioteca" aria-label="Filtrar tu biblioteca" autocomplete="off"></label>
+      <span class="status" id="status"></span>
+    </div>
+    <div class="view" id="view"><p class="small">Cargando tu música…</p></div>
+  </main>
+  <footer class="player" id="player">
+    <div class="np" id="np" role="button" tabindex="0" aria-label="Ver lo que suena">
+      <div class="cov" id="np-cov"><b>♪</b></div>
+      <div><strong id="np-t">Nada sonando</strong><span id="np-a">Elige una canción</span></div>
+    </div>
+    <div class="ctr">
+      <div class="btns">
+        <button class="icon side-b" id="b-shuf" aria-label="Aleatorio" title="Aleatorio"></button>
+        <button class="icon side-b" id="b-prev" aria-label="Anterior" title="Anterior"></button>
+        <button class="pp" id="b-play" aria-label="Reproducir" title="Reproducir"></button>
+        <button class="icon" id="b-next" aria-label="Siguiente" title="Siguiente"></button>
+        <button class="icon side-b" id="b-rep" aria-label="Repetir" title="Repetir"></button>
+      </div>
+      <div class="seek"><span id="t-cur">0:00</span><input type="range" id="seek" min="0" max="1000" value="0" aria-label="Posición"><span id="t-dur">0:00</span></div>
+    </div>
+    <div class="vol"><button class="icon" id="b-mute" aria-label="Silenciar"></button><input type="range" id="vol" min="0" max="100" value="80" aria-label="Volumen"></div>
+    <div class="mini-p"><b id="mini-p"></b></div>
+  </footer>
+  <nav class="mnav" id="mnav"></nav>
+</div>
+<audio id="audio" preload="auto"></audio>
+<input id="file" type="file" hidden multiple>
+<script src="vendor/qrcode.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>
