@@ -873,7 +873,7 @@ def nuevo_lote(urls, kbps, cancion=None):
     return lote
 
 
-APP_CELULAR = os.environ.get("YUREVAL_APP_CELULAR", "https://aldeano-script.github.io/yureval/")
+APP_CELULAR = os.environ.get("YUREVAL_APP_CELULAR", "https://aldeano-script.github.io/Yureval/")
 RED = os.environ.get("YUREVAL_SOLO_LOCAL") != "1"
 PUERTO_REAL = PUERTO
 BIB = None
