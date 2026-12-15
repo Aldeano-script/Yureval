@@ -130,12 +130,22 @@ const Local = {
     return new Promise((ok, no) => {
       const r = indexedDB.open('yureval', 1);
       r.onupgradeneeded = () => { const d = r.result; for (const s of ['canciones', 'audio', 'portadas', 'playlists']) d.createObjectStore(s); };
-      r.onsuccess = () => { this.db = r.result; ok(this.db); };
+      r.onsuccess = () => {
+        this.db = r.result;
+        // iOS cierra la conexión cuando la app pasa a segundo plano: se vuelve a abrir sola
+        this.db.onclose = () => { this.db = null; };
+        this.db.onversionchange = () => { try { this.db.close(); } catch (e) {} this.db = null; };
+        ok(this.db);
+      };
       r.onerror = () => no(r.error);
     });
   },
-  async tx(store, modo, f) {
-    const d = await this.abrir();
+  async tx(store, modo, f, reintento) {
+    let d = await this.abrir();
+    try { d.transaction(store, 'readonly'); } catch (e) {
+      if (reintento) throw e;
+      this.db = null; return this.tx(store, modo, f, true);
+    }
     return new Promise((ok, no) => {
       const t = d.transaction(store, modo); const s = t.objectStore(store); let res;
       const q = f(s); if (q) q.onsuccess = () => { res = q.result; };
@@ -148,12 +158,28 @@ const Local = {
     const generos = [...new Set(cs.map(c => c.genero || SIN))].sort((a, b) => (a === SIN) - (b === SIN) || a.localeCompare(b));
     return {canciones: cs, generos};
   },
-  audio(c) { return this.blobUrl('audio', c.id); },
+  /* En iPhone, un archivo leído de la base de datos deja de poder leerse cuando la app pasa a segundo plano
+     (error de WebKit). Por eso cada canción se lee de nuevo al tocarla y se copia a la memoria. */
+  async enMemoria(store, id) {
+    for (let i = 0; i < 2; i++) {
+      try {
+        const b = await this.tx(store, 'readonly', s => s.get(id));
+        if (!b) return null;
+        return new Blob([await b.arrayBuffer()], {type: b.type || (store === 'audio' ? 'audio/mpeg' : 'image/jpeg')});
+      } catch (e) { this.db = null; if (i) throw e; }
+    }
+  },
+  async audio(c) {
+    const b = await this.enMemoria('audio', c.id); if (!b) return null;
+    if (this.urlAudio) URL.revokeObjectURL(this.urlAudio);
+    this.urlAudio = URL.createObjectURL(b);
+    return this.urlAudio;
+  },
   portada(c) { return c.portada ? this.blobUrl('portadas', c.id) : null; },
   blobUrl(store, id) {
     const k = store + id;
     if (this.urls.has(k)) return this.urls.get(k);
-    const p = this.tx(store, 'readonly', s => s.get(id)).then(b => b ? URL.createObjectURL(b) : null);
+    const p = this.enMemoria(store, id).then(b => b ? URL.createObjectURL(b) : null).catch(() => { this.urls.delete(k); return null; });
     this.urls.set(k, p);
     return p;
   },
@@ -175,7 +201,7 @@ const Local = {
   },
   async borrarPlaylist(id) { await this.tx('playlists', 'readwrite', s => s.delete(id)); await this.tx('portadas', 'readwrite', s => s.delete('pl:' + id)); },
   portadaPlaylist(p) { if (!p.portada) return null; const k = 'portadas' + 'pl:' + p.id; const u = this.urls.get(k); if (u && u.v === p.portada) return u.p;
-    const pr = this.tx('portadas', 'readonly', s => s.get('pl:' + p.id)).then(b => b ? URL.createObjectURL(b) : null); this.urls.set(k, {v: p.portada, p: pr}); return pr; },
+    const pr = this.enMemoria('portadas', 'pl:' + p.id).then(b => b ? URL.createObjectURL(b) : null).catch(() => null); this.urls.set(k, {v: p.portada, p: pr}); return pr; },
   async ponerPortadaPlaylist(p, blob) { await this.tx('portadas', 'readwrite', s => s.put(blob, 'pl:' + p.id)); await this.guardarPlaylist(Object.assign({}, p, {portada: Date.now()})); },
   async quitarPortadaPlaylist(p) { await this.tx('portadas', 'readwrite', s => s.delete('pl:' + p.id)); const n = Object.assign({}, p); delete n.portada; await this.tx('playlists', 'readwrite', s => s.put(n, n.id)); },
   async porGenero() {
@@ -429,7 +455,8 @@ function rutas() {
   const r = [['inicio', 'Inicio', I.home], ['buscar', 'Buscar', I.search]];
   r.push(['biblioteca', 'Tu biblioteca', I.lib], ['generos', 'Géneros', I.genre], ['playlists', 'Playlists', I.list]);
   r.push(S.modo === 'laptop' ? ['descargar', 'Descargar', I.down] : ['importar', 'Agregar música', I.down]);
-  if (S.modo === 'laptop') r.push(['migrar', 'Migrar música', I.migr], ['celular', 'Pasar al celular', I.phone]);
+  r.push(['migrar', S.modo === 'laptop' ? 'Migrar música' : 'Importar playlists', I.migr]);
+  if (S.modo === 'laptop') r.push(['celular', 'Pasar al celular', I.phone]);
   return r;
 }
 function pintarNav() {
@@ -444,7 +471,12 @@ function pintarLateral() {
   $('#side-pls').innerHTML = E.playlists.map(p => `<a href="#playlist/${esc(p.id)}" class="${actual === 'playlist/' + p.id ? 'on' : ''}">${esc(p.nombre)}</a>`).join('') ||
     '<p class="small" style="padding:0 12px">Aún no tienes playlists.</p>';
   $('#side-foot').textContent = plural(E.canciones.length, 'canción', 'canciones') + (S.modo === 'celular' ? ' en este teléfono' : '');
-  $('#status').textContent = E.buscando ? 'Buscando género y portada de ' + plural(E.buscando, 'canción', 'canciones') + '…' : '';
+  const enCursoL = [...activos.values()].filter(l => l.estado !== 'terminado' || l.pasando && !/^Listo/.test(l.pasando));
+  if (enCursoL.length) {
+    const g = enCursoL.map(progresoLote).reduce((a, b) => ({hechas: a.hechas + b.hechas, total: a.total + b.total, falta: (a.falta || 0) + (b.falta || 0), frac: 0}), {hechas: 0, total: 0, falta: 0});
+    const l0 = enCursoL[0];
+    $('#status').innerHTML = `<a href="#${S.modo === 'laptop' ? 'descargar' : 'migrar'}" class="st-prog"><span>${l0.pasando && l0.estado === 'terminado' ? esc(l0.pasando) : `Descargando ${g.hechas}/${g.total}` + (g.falta ? ` · ~${tiempoLargo(g.falta)}` : '')}</span><i><b style="width:${g.total ? (g.hechas / g.total * 100).toFixed(1) : 0}%"></b></i></a>`;
+  } else $('#status').textContent = E.buscando ? 'Buscando género y portada de ' + plural(E.buscando, 'canción', 'canciones') + '…' : '';
 }
 
 let filtro = '';
@@ -647,7 +679,7 @@ function vGenero(v, g) {
 }
 function vPlaylists(v) {
   v.innerHTML = '<h1>Playlists</h1>' +
-    `<div class="row-actions"><button class="btn pri" id="np">${I.plus} Nueva playlist</button><button class="btn" id="ng">Nueva por género…</button><button class="btn" id="pg">Una por cada género</button></div>` +
+    `<div class="row-actions"><button class="btn pri" id="np">${I.plus} Nueva playlist</button><a class="btn" href="#migrar">${I.migr} Importar playlist</a><button class="btn" id="ng">Nueva por género…</button><button class="btn" id="pg">Una por cada género</button></div>` +
     (E.playlists.length ? '<div class="grid">' + E.playlists.map(tarjetaPlaylist).join('') + '</div>' : '<div class="empty"><strong>Todavía no tienes playlists</strong>Crea una a mano o deja que Yureval arme una por cada género.</div>');
   v.querySelector('#np').onclick = () => nuevaPlaylist(false);
   v.querySelector('#ng').onclick = () => nuevaPlaylist(true);
@@ -826,16 +858,59 @@ async function traerAlCelular(id, dest) {
   await cargar();
 }
 const seguidos = new Set();
+const activos = new Map();   // descargas en curso (para la barra de progreso de todas las pantallas)
+function tiempoLargo(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h} h ${m} min` : m ? `${m} min ${s % 60 < 10 ? '0' : ''}${s % 60} s` : `${s % 60} s`; }
+function progresoLote(l) {
+  const total = l.items.length, hechas = l.items.filter(i => i.estado === 'listo').length, fallas = l.items.filter(i => i.estado === 'error').length;
+  const ahora = l.ahora || Date.now() / 1000, ini = l.inicio || l.creado || ahora;
+  const pasado = (l.fin || ahora) - ini, terminadas = hechas + fallas;
+  const parcial = l.items.reduce((s, i) => s + (i.estado !== 'listo' && i.estado !== 'error' ? (i.progreso || 0) : 0), 0);
+  const ritmo = terminadas + parcial > 0.3 ? pasado / (terminadas + parcial) : 0;
+  const falta = l.estado === 'terminado' ? 0 : ritmo ? ritmo * Math.max(0, total - terminadas - parcial) : null;
+  return {total, hechas, fallas, pasado, falta, frac: total ? (terminadas + parcial) / total : 0};
+}
+function barraHTML(l, titulo) {
+  const g = progresoLote(l);
+  const nombre = titulo || ((l.listas || []).map(x => x.nombre).join(', ') || 'Descarga');
+  const texto = l.estado === 'terminado'
+    ? `Terminado: ${g.hechas} de ${plural(g.total, 'canción', 'canciones')} en ${tiempoLargo(g.pasado)}${g.fallas ? ` · ${g.fallas} con error` : ''}`
+    : `${g.hechas} de ${plural(g.total, 'canción', 'canciones')} · ${tiempoLargo(g.pasado)}` + (g.falta != null ? ` · faltan ~${tiempoLargo(g.falta)}` : ' · calculando…');
+  return `<div class="prog"><div class="prog-t"><b>${esc(nombre)}</b><span>${esc(texto)}</span></div><div class="bar-p big"><b style="width:${(g.frac * 100).toFixed(1)}%"></b></div>${l.pasando ? `<p class="small">${esc(l.pasando)}</p>` : ''}</div>`;
+}
+/* celular: al terminar una playlist en la laptop, se copia sola a este teléfono */
+async function pasarLoteAlCelular(l) {
+  const ids = l.items.filter(i => i.estado === 'listo' && i.id).map(i => i.id);
+  let n = 0;
+  for (const id of ids) {
+    l.pasando = `Pasando al teléfono: ${++n} de ${ids.length}…`; pintarLateral(); pintarLotes();
+    try { await traerAlCelular(id, null); } catch (e) {}
+  }
+  for (const [g, lista] of (l.listas || []).entries()) {
+    if (!lista.playlist) continue;
+    const suyas = l.items.filter(i => i.grupo === g && i.estado === 'listo' && E.porId.has(i.id)).map(i => i.id);
+    const ex = E.playlists.find(x => x.id === lista.playlist);
+    await Local.guardarPlaylist({id: lista.playlist, nombre: lista.nombre, generos: [], canciones: [...new Set([...(ex?.canciones || []), ...suyas])]});
+  }
+  l.pasando = `Listo en tu teléfono: ${plural(ids.length, 'canción', 'canciones')}.`;
+  await cargar(); pintarLotes(); toast('Playlist lista en tu teléfono');
+}
 function seguirLote(id, cb) {
   if (seguidos.has(id)) return; seguidos.add(id);
   let listos = -1;
   const paso = async () => {
     try {
       const l = await Red.pedir('api/lote/' + id);
+      if (l.items.length > 1) { activos.set(id, Object.assign(activos.get(id) || {}, l)); pintarLateral(); }
       cb(l);
       const n = l.items.filter(i => i.estado === 'listo').length;
       if (n !== listos) { listos = n; await cargar(); if (!['buscar', 'descargar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) render(); }
-      if (l.estado === 'terminado') { seguidos.delete(id); await cargar(); vigilar(); return; }
+      if (l.estado === 'terminado') {
+        seguidos.delete(id);
+        if (S.modo === 'celular' && l.items.length > 1) await pasarLoteAlCelular(activos.get(id) || l);
+        await cargar(); vigilar();
+        setTimeout(() => { activos.delete(id); pintarLateral(); }, 60000);
+        return;
+      }
     } catch (e) {}
     setTimeout(paso, 1000);
   };
@@ -875,9 +950,8 @@ function portadaLote(it) {
 function pintarLotes() {
   const box = $('#lotes'); if (!box) return;
   box.innerHTML = lotes.map(l => {
-    const listos = l.items.filter(i => i.estado === 'listo').length;
-    const pls = (l.listas || []).filter(x => x.playlist).map(x => `<a class="btn sm" href="#playlist/${esc(x.playlist)}">Abrir playlist “${esc(x.nombre)}”</a>`).join(' ');
-    return `<div style="margin-top:18px"><p style="margin:0 0 6px;font-weight:700">${l.estado === 'terminado' ? esc(l.resumen || '') : listos + ' de ' + l.items.length + ' listos'} ${pls}</p><ul class="list">` +
+    const pls = (l.listas || []).filter(x => x.playlist).map(x => `<a class="btn sm" href="#playlist/${esc(x.playlist)}">Abrir “${esc(x.nombre)}”</a>`).join(' ');
+    return `<div style="margin-top:18px">${barraHTML(activos.get(l.id) ? Object.assign({}, l, {pasando: activos.get(l.id).pasando}) : l)}<p style="margin:8px 0">${pls}</p><ul class="list">` +
       l.items.slice(0, 300).map(it => `<li><div class="l1">${portadaLote(it)}<span class="tt">${esc(it.titulo || it.url)}</span><span class="small ${it.estado === 'error' ? 'err' : it.estado === 'listo' ? 'okc' : ''}">${esc(it.estado === 'error' ? it.error : estados[it.estado] || it.estado)}</span></div>` +
         (it.estado !== 'listo' && it.estado !== 'error' ? `<div class="bar-p"><b style="width:${(it.progreso * 100).toFixed(1)}%"></b></div>` : '') + '</li>').join('') + '</ul></div>';
   }).join('');
@@ -885,7 +959,9 @@ function pintarLotes() {
 }
 function vImportar(v) {
   v.innerHTML = '<h1>Agregar música</h1><p class="lead">La música se guarda dentro de este teléfono y suena sin conexión.</p>' +
-    '<div class="box" id="tl"></div><h2>Sin internet: por Wi-Fi con un ZIP</h2>' +
+    '<div class="box" id="tl"></div>' +
+    '<div class="box"><h3>Importar playlists de Spotify, Apple Music o YouTube Music</h3><p>Pega el enlace de una playlist o sube el archivo que exporta cada app. Llega con su nombre y todas sus canciones.</p><a class="btn pri" href="#migrar">' + I.migr + ' Importar playlist</a></div>' +
+    '<h2>Sin internet: por Wi-Fi con un ZIP</h2>' +
     '<div class="steps"><div class="box"><span class="num">1</span><h3>En la laptop</h3><p>Abre Yureval y entra a <b>Pasar al celular</b>. Escanea el código con este teléfono (misma red Wi-Fi) y descarga el ZIP de tu biblioteca o de una playlist.</p></div>' +
     '<div class="box"><span class="num">2</span><h3>Aquí</h3><p>Elige ese ZIP (o archivos MP3 sueltos). Se agregan con su portada, género y playlists.</p><button class="btn pri" id="imp">Elegir ZIP o MP3</button><div id="iprog" class="small" style="margin-top:12px"></div></div></div>' +
     '<div class="box"><h3>Convertir un video de este teléfono</h3>' + conversorHTML() + '</div>' + espacioHTML();
@@ -1013,7 +1089,13 @@ async function vCelular(v) {
 
 /* ---------------- migrar desde Spotify, Apple Music y YouTube Music (laptop) ---------------- */
 function vMigrar(v) {
-  v.innerHTML = '<h1>Migrar música</h1><p class="lead">Trae tus playlists y canciones guardadas de otras apps. Yureval crea cada playlist con su nombre y descarga sus canciones (las que ya tienes no se repiten).</p>' +
+  if (!Red.listo()) {
+    v.innerHTML = '<h1>Importar playlists</h1><p class="lead">Tu laptop descarga las canciones y llegan solas a este teléfono, con su playlist.</p>' + conectarHTML();
+    activarConectar(v, () => render());
+    return;
+  }
+  const cel = S.modo === 'celular';
+  v.innerHTML = `<h1>${cel ? 'Importar playlists' : 'Migrar música'}</h1><p class="lead">Trae tus playlists y canciones guardadas de otras apps. Yureval crea cada playlist con su nombre y descarga sus canciones (las que ya tienes no se repiten)${cel ? '. Tu laptop las descarga y después pasan solas a este teléfono' : ''}.</p>` +
     '<div class="box"><h3>1 · Pega enlaces de playlists o álbumes</h3><p>Funciona con playlists <b>públicas</b> de Spotify, Apple Music y YouTube Music. Uno por línea.</p>' +
     '<label class="field"><textarea id="mlinks" placeholder="https://open.spotify.com/playlist/…&#10;https://music.apple.com/mx/playlist/…&#10;https://music.youtube.com/playlist?list=…"></textarea></label><button class="btn pri" id="mgo">Migrar enlaces</button><p class="err" id="merr" hidden></p></div>' +
     '<div class="box"><h3>2 · Para tus canciones guardadas y playlists privadas</h3><p>Pide a cada app la copia de tu música y súbela aquí. Así entran también tus “Me gusta” y las playlists que no son públicas.</p><div class="steps">' +
@@ -1027,7 +1109,7 @@ function vMigrar(v) {
   v.querySelector('#mgo').onclick = async () => {
     const err = v.querySelector('#merr'); err.hidden = true; const t = v.querySelector('#mlinks').value;
     if (!t.trim()) { err.textContent = 'Pega al menos un enlace.'; err.hidden = false; return; }
-    try { seguir(await Servidor.post('api/lote', {enlaces: t, kbps: kb()})); v.querySelector('#mlinks').value = ''; toast('Migrando… las playlists aparecen mientras se descargan'); }
+    try { seguir(await Red.post('api/lote', {enlaces: t, kbps: kb()})); v.querySelector('#mlinks').value = ''; toast('Migrando… las playlists aparecen mientras se descargan'); }
     catch (e) { err.textContent = e.message; err.hidden = false; }
   };
   const caja = v.querySelector('#mlistas');
@@ -1035,7 +1117,7 @@ function vMigrar(v) {
     for (const f of files) {
       const div = document.createElement('div'); div.className = 'box'; div.style.marginTop = '14px'; div.innerHTML = `<p class="small">Leyendo ${esc(f.name)}…</p>`; caja.prepend(div);
       try {
-        const r = await fetch('api/migrar/leer', {method: 'POST', headers: {'X-Nombre': encodeURIComponent(f.name)}, body: f});
+        const r = await fetch(Red.url('api/migrar/leer?nombre=' + encodeURIComponent(f.name)), {method: 'POST', body: f});
         const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'No pude leer el archivo');
         div.innerHTML = `<h3>${esc(f.name)}</h3><p>Encontré ${plural(d.listas.length, 'lista', 'listas')}. Elige cuáles migrar:</p><div class="checks" style="flex-direction:column;align-items:stretch">` +
           d.listas.map((l, i) => `<label><input type="checkbox" value="${i}" checked><span><b>${esc(l.nombre)}</b> · ${plural(l.total, 'canción', 'canciones')}<br><span class="small">${esc(l.ejemplos.join(' · '))}</span></span></label>`).join('') +
@@ -1043,7 +1125,7 @@ function vMigrar(v) {
         div.querySelector('button').onclick = async e => {
           const elegidas = [...div.querySelectorAll('input:checked')].map(x => +x.value); if (!elegidas.length) return toast('Elige al menos una lista');
           e.target.disabled = true;
-          try { seguir(await Servidor.post('api/migrar', {token: d.token, elegidas, kbps: kb()})); div.remove(); toast('Migrando… las playlists aparecen mientras se descargan'); }
+          try { seguir(await Red.post('api/migrar', {token: d.token, elegidas, kbps: kb()})); div.remove(); toast('Migrando… las playlists aparecen mientras se descargan'); }
           catch (x) { toast(x.message); e.target.disabled = false; }
         };
       } catch (e) { div.innerHTML = `<p class="err">${esc(f.name)}: ${esc(e.message)}</p>`; }
@@ -1245,7 +1327,22 @@ function marcarSonando() {
 A.addEventListener('ended', () => P.siguiente(true));
 A.addEventListener('play', () => P.pintarBotones());
 A.addEventListener('pause', () => { P.pintarBotones(); P.guardar(); });
-A.addEventListener('error', () => { if (A.src && (P.cola.length > 1 || P.radio)) { toast('No se pudo reproducir; paso a la siguiente'); setTimeout(() => P.siguiente(true), 800); } });
+let fallos = 0, reintentado = null;
+A.addEventListener('playing', () => { fallos = 0; });
+A.addEventListener('error', () => {
+  if (!A.src) return;
+  const c = P.actual();
+  // primero se vuelve a leer la misma canción (en iPhone el archivo puede haberse "soltado" al volver a la app)
+  if (c && reintentado !== c.id) { reintentado = c.id; const t = A.currentTime || 0; P.cargar(true).then(() => { if (t) A.addEventListener('loadedmetadata', () => { A.currentTime = t; }, {once: true}); }); return; }
+  reintentado = null;
+  if (++fallos >= 3) { fallos = 0; toast('No pude reproducir varias canciones seguidas. Cierra y abre Yureval.'); A.pause(); return; }
+  if (P.cola.length > 1 || P.radio) { toast('No se pudo reproducir; paso a la siguiente'); setTimeout(() => P.siguiente(true), 800); }
+});
+document.addEventListener('visibilitychange', () => {
+  // al volver a la app: si lo que estaba sonando quedó sin archivo, se vuelve a leer sin perder la posición
+  if (document.visibilityState !== 'visible' || S?.modo !== 'celular' || !P.actual() || P.actual().web) return;
+  if (A.error || (A.paused && A.readyState === 0)) { const t = A.currentTime; P.cargar(false).then(() => A.addEventListener('loadedmetadata', () => { try { A.currentTime = t; } catch (e) {} }, {once: true})); }
+});
 let arrastrando = false, ultimoGuardado = 0;
 A.addEventListener('timeupdate', () => {
   const d = A.duration || 0, t = A.currentTime || 0, p = d ? t / d * 100 : 0;
