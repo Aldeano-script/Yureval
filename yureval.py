@@ -265,9 +265,21 @@ def lista_youtube(url):
 
 def buscar_canciones(q):
     from urllib.parse import urlencode
-    url = "https://itunes.apple.com/search?" + urlencode(
-        {"term": q, "entity": "song", "limit": 25, "country": "MX", "lang": "es_mx"})
-    datos = json.loads(_bajar_texto(url))
+    resultados, vistos, fallos = [], set(), 0
+    for pais, idioma in (("MX", "es_mx"), ("US", "en_us")):
+        url = "https://itunes.apple.com/search?" + urlencode(
+            {"term": q, "entity": "song", "limit": 50, "country": pais, "lang": idioma})
+        try:
+            for r in json.loads(_bajar_texto(url)).get("results", []):
+                clave = ((r.get("artistName") or "").lower(), (r.get("trackName") or "").lower())
+                if clave not in vistos:
+                    vistos.add(clave)
+                    resultados.append(r)
+        except Exception:
+            fallos += 1
+    if fallos == 2:
+        raise RuntimeError("No se pudo conectar con el buscador de canciones.")
+    datos = {"results": resultados}
     from biblioteca import _norm
     palabras = set(_norm(q).split())
     malas = ("lullaby", "cuna", "instrumental", "karaoke", "tribute", "cover", "piano version", "made famous",
@@ -292,10 +304,15 @@ def buscar_canciones(q):
         bajo = (c["titulo"] + " " + " ".join(c["artistas"]) + " " + c["album"]).lower()
         if any(m in bajo and m not in q.lower() for m in malas):
             p -= 1.0
+        tit = set(_norm(re.sub(r"\(.*?\)|\[.*?\]", "", c["titulo"])).split())
+        if tit and tit <= palabras:
+            p += 0.5  # el título que escribiste
+            if art and art <= palabras:
+                p += 1.0  # título y artista exactos: la canción que buscas
         return p
 
     orden = sorted(range(len(res)), key=lambda i: (-puntos(res[i]), i))
-    return [res[i] for i in orden]
+    return [res[i] for i in orden][:30]
 
 
 def buscar_videos(q):
