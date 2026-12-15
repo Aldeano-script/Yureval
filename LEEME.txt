@@ -1,0 +1,29 @@
+YUREVAL
+=======
+
+Tu música sin conexión, en la laptop y en el celular.
+
+En la laptop (abre el acceso directo "Yureval" del Escritorio)
+- Buscar: escribe una canción o artista y descárgala con un toque (con portada y género).
+- Descargar: pega enlaces de YouTube o Spotify, uno por línea. También playlists completas:
+  se bajan todas sus canciones y se crea la misma playlist en Yureval.
+  También conviertes videos de tu computadora a MP3.
+- Tu biblioteca, Géneros y Playlists: escucha tu música. Yureval busca solo el género y la
+  portada de cada canción. Puedes crear playlists por género que se llenan solas.
+- Pasar al celular: instala la app en el teléfono y pásale tu música por Wi-Fi.
+- Para instalar Yureval como app de Windows: en Edge o Chrome, con Yureval abierto,
+  pulsa el icono "Instalar" de la barra de direcciones.
+
+La música se guarda en Música\Yureval. Deja abierta la ventana negra mientras usas Yureval;
+ciérrala para apagarlo. Cada vez que lo abres se actualiza yt-dlp, que es lo que mantiene
+funcionando las descargas cuando YouTube cambia algo.
+
+La primera vez Windows puede preguntar si Python puede usar la red: elige "Redes privadas"
+y "Permitir". Eso solo sirve para pasar música al celular en tu Wi-Fi de casa.
+
+Uso responsable
+Descarga solo música tuya, libre o con permiso del autor. Descargar contenido ajeno puede ir
+contra las condiciones de YouTube y Spotify y los derechos de autor.
+
+Componentes: yt-dlp (Unlicense), ffmpeg vía imageio-ffmpeg, deno, mutagen, lamejs (LGPL),
+qrcode-generator (MIT). Géneros y portadas: búsqueda pública de iTunes.

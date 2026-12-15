@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yureval · Pasar música al celular</title>
+<link rel="icon" href="icons/favicon.png">
+<link rel="stylesheet" href="app.css">
+<style>body{overflow:auto}.wrap{max-width:640px;margin:0 auto;padding:24px 18px 60px}.wrap h1{font-size:30px;margin:14px 0 10px}.dl{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--panel);border-radius:12px;padding:12px 14px;margin-top:10px}.dl strong{display:block}.dl span{color:var(--mut);font-size:13px}</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand" style="padding:0"><img src="icons/icon-192.png" alt="">Yureval</div>
+  <h1>Pasar música a este teléfono</h1>
+  <p class="small">1. Descarga aquí el ZIP de lo que quieras llevar. 2. Abre la app Yureval en este teléfono, entra a <b>Agregar música</b> y elige ese ZIP.</p>
+  <p class="small" id="app"></p>
+  <div id="lista"><p class="small">Cargando…</p></div>
+</div>
+<script>
+{
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const k = new URLSearchParams(location.search).get('k') || '';
+const kq = 'k=' + encodeURIComponent(k);
+fetch('api/celular?' + kq).then(r => r.ok ? r.json() : Promise.reject(r.status)).then(d => {
+  if (d.app_celular && /^https:\/\//.test(d.app_celular)) document.getElementById('app').innerHTML = '¿Todavía no tienes la app? Ábrela aquí e instálala: <a href="' + esc(d.app_celular) + '">' + esc(d.app_celular) + '</a>';
+  const fila = (n, sub, url) => '<div class="dl"><div><strong>' + esc(n) + '</strong><span>' + esc(sub) + '</span></div><a class="btn pri sm" href="' + esc(url) + '">Descargar ZIP</a></div>';
+  document.getElementById('lista').innerHTML = fila('Toda mi biblioteca', d.total + ' canciones', 'api/exportar?' + kq) +
+    d.playlists.map(p => fila(p.nombre, p.canciones + ' canciones', 'api/exportar/' + p.id + '?' + kq)).join('');
+}).catch(() => { document.getElementById('lista').innerHTML = '<div class="empty"><strong>No pude conectar con Yureval</strong>Vuelve a escanear el código desde la pantalla <b>Pasar al celular</b> de la laptop.</div>'; });
+}
+</script>
+</body>
+</html>
