@@ -231,3 +231,12 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;bac
 .res .act .est span{display:inline}
 .res .cov{font-size:52px}
 .res .act .btn{flex:none}.res .act .btn svg{width:18px;height:18px}
+.prog{background:var(--panel2);border-radius:12px;padding:12px 14px}
+.prog-t{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.prog-t span{color:var(--mut);font-size:14px}
+.bar-p.big{height:8px}
+.st-prog{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-size:13px;font-weight:600}
+.st-prog i{display:block;width:120px;height:6px;border-radius:9px;background:var(--panel2);overflow:hidden}
+.st-prog i b{display:block;height:100%;background:var(--acc)}
+@media (max-width:820px){.top .status:has(.st-prog){display:block}.st-prog i{width:56px}}
+.list .l1>span.small{flex:0 1 45%;text-align:end;min-width:0}

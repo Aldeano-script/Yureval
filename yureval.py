@@ -695,6 +695,7 @@ def nuevo_item(url, titulo="", grupo=None, cancion=None):
 def procesar(lote):
     carpeta = Path(lote["carpeta"])
     lote["estado"] = "trabajando"
+    lote["inicio"] = time.time()
     items = lote["items"]
     i = 0
     while i < len(items):
@@ -742,6 +743,7 @@ def procesar(lote):
         pass
     ok = sum(1 for it in items if it["estado"] == "listo")
     lote["estado"] = "terminado"
+    lote["fin"] = time.time()
     lote["resumen"] = f"{ok} de {len(items)} audios listos"
 
 
@@ -1318,7 +1320,7 @@ class Manejador(BaseHTTPRequestHandler):
             datos = self._crudo(400_000_000)
             if datos is None:
                 return self._json({"error": "El archivo está vacío o es demasiado grande."}, 400)
-            nombre = unquote(self.headers.get("X-Nombre") or "lista.txt")
+            nombre = unquote(self.headers.get("X-Nombre") or "") or self._consulta("nombre") or "lista.txt"
             try:
                 listas = migrar.leer(nombre, datos)
             except Exception:  # noqa: BLE001
@@ -1463,7 +1465,7 @@ def nuevo_lote(urls, kbps, cancion=None, items=None, listas=None, prefijo="Desca
         n += 1
     carpeta.mkdir(parents=True, exist_ok=True)
     lote = {"id": uuid.uuid4().hex[:12], "carpeta": str(carpeta), "kbps": kbps,
-            "estado": "en cola", "listas": listas or [], "items": items or [nuevo_item(u) for u in urls]}
+            "estado": "en cola", "creado": time.time(), "listas": listas or [], "items": items or [nuevo_item(u) for u in urls]}
     if cancion:
         lote["items"][0] = nuevo_item(lote["items"][0]["url"], "", None, cancion)
     with CANDADO:
@@ -1474,7 +1476,7 @@ def nuevo_lote(urls, kbps, cancion=None, items=None, listas=None, prefijo="Desca
 
 def resumen_lote(lote):
     """El lote sin los datos internos de cada canción (las migraciones pueden traer miles)."""
-    return dict(lote, items=[{k: v for k, v in it.items() if k != "cancion"} for it in lote["items"]])
+    return dict(lote, ahora=time.time(), items=[{k: v for k, v in it.items() if k != "cancion"} for it in lote["items"]])
 
 
 MIGRACIONES = {}
@@ -1482,7 +1484,7 @@ MIGRACIONES = {}
 # ---------------- acceso del celular por internet ----------------
 REMOTO_GET = re.compile(r"^/api/(info|buscar|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
                         r"portada/[0-9a-f]{16}|cancion/[0-9a-f]{16}|lote/[0-9a-f]{12}|playlists/[0-9a-f]{12}/portada)$")
-REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar)$")
+REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar|lote|migrar|migrar/leer)$")
 CODIGO = ""
 TUNEL = None
 FALLOS = []
@@ -1531,7 +1533,7 @@ class ManejadorRemoto(Manejador):
 
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range, X-Nombre")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range")
         super().end_headers()
