@@ -3,6 +3,15 @@ YUREVAL
 
 Tu música sin conexión, en la laptop y en el celular.
 
+Instalar en Windows (lo más fácil)
+- Descarga Yureval-Instalador.exe:
+  https://github.com/Aldeano-script/Yureval/releases/latest/download/Yureval-Instalador.exe
+- Ábrelo y pulsa Instalar. Si Windows dice que protegió tu PC: "Más información" y
+  "Ejecutar de todas formas". No pide contraseña de administrador ni instalar Python.
+- Yureval abre en su propia ventana. Para anclarlo: clic derecho en su icono de la barra
+  de tareas y "Anclar a la barra de tareas". Escuchar tu música no necesita internet.
+- Al cerrar la ventana se apaga Yureval (y la conexión con tu celular).
+
 En la laptop (abre el acceso directo "Yureval" del Escritorio)
 - Buscar: escribe una canción o artista y descárgala con un toque (con portada y género).
 - Descargar: pega enlaces de YouTube o Spotify, uno por línea. También playlists completas:

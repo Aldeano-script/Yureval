@@ -52,6 +52,9 @@ def ruta_ffmpeg():
 
 
 def runtime_js():
+    incluido = Path(getattr(sys, "_MEIPASS", AQUI)) / ("deno.exe" if os.name == "nt" else "deno")
+    if getattr(sys, "frozen", False) and incluido.exists():  # app de escritorio: deno viene adentro
+        return {"deno": {"path": str(incluido)}}
     try:
         import deno
         ruta = deno.find_deno_bin()
@@ -1754,7 +1757,7 @@ def iniciar_remoto():
         return
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    TUNEL = Tunel(AQUI / ".herramientas", srv.server_address[1], CODIGO, AGENTE)
+    TUNEL = Tunel(Path(os.environ.get("YUREVAL_HERRAMIENTAS") or (AQUI / ".herramientas")), srv.server_address[1], CODIGO, AGENTE)
     TUNEL.iniciar()
 
 

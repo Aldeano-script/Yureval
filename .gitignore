@@ -1,4 +1,4 @@
-.venv/
-__pycache__/
 *.pyc
 .herramientas/
+.venv/
+__pycache__/

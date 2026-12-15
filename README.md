@@ -10,3 +10,10 @@ Tu música sin conexión, en la laptop y en el celular.
 La carpeta `web/` es la app (la misma en ambos). En el celular guarda la música dentro del teléfono (IndexedDB) y funciona sin internet.
 
 Usa Yureval con música tuya, libre o con permiso del autor.
+
+## Instalador para Windows
+
+[Descargar Yureval-Instalador.exe](https://github.com/Aldeano-script/Yureval/releases/latest/download/Yureval-Instalador.exe)
+
+Se arma solo en GitHub Actions al subir una etiqueta `v*` (`escritorio.py` + PyInstaller + Inno Setup).
+La app abre en su propia ventana (WebView2), se ancla a la barra de tareas y actualiza yt-dlp al abrirse.
