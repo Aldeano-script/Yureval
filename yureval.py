@@ -277,13 +277,32 @@ def buscar_canciones(q):
                     resultados.append(r)
         except Exception:
             fallos += 1
-    if fallos == 2:
+    # Deezer: tiene canciones que a iTunes le faltan (por ejemplo, algunas de Bad Bunny)
+    try:
+        dz = json.loads(_bajar_texto("https://api.deezer.com/search?" + urlencode({"q": q, "limit": 50})))
+        for r in dz.get("data", []) or []:
+            art = (r.get("artist") or {}).get("name") or ""
+            tit = r.get("title") or ""
+            clave = (art.lower(), tit.lower())
+            if not tit or clave in vistos:
+                continue
+            vistos.add(clave)
+            alb = r.get("album") or {}
+            resultados.append({"kind": "song", "trackName": tit, "artistName": art,
+                               "collectionName": alb.get("title") or "", "primaryGenreName": "",
+                               "trackTimeMillis": int(r.get("duration") or 0) * 1000,
+                               "artworkUrl100": "", "_portada": alb.get("cover_xl") or alb.get("cover_big") or "",
+                               "_album_deezer": alb.get("id")})
+    except Exception:
+        fallos += 1
+    if fallos == 3:
         raise RuntimeError("No se pudo conectar con el buscador de canciones.")
     datos = {"results": resultados}
     from biblioteca import _norm
     palabras = set(_norm(q).split())
     malas = ("lullaby", "cuna", "instrumental", "karaoke", "tribute", "cover", "piano version", "made famous",
-             "originally performed", "8 bit", "8-bit", "music box", "cajita", "remake")
+             "originally performed", "8 bit", "8-bit", "music box", "cajita", "remake", "workout", "bpm",
+             "dance version", "remix", "orchestra", "hits orchestra", "sped up", "slowed", "acoustic version")
     res = []
     for r in datos.get("results", []):
         if r.get("kind") != "song" or not r.get("trackName"):
@@ -291,8 +310,8 @@ def buscar_canciones(q):
         res.append({"titulo": r["trackName"], "artistas": [r.get("artistName", "")] if r.get("artistName") else [],
                     "album": r.get("collectionName", ""), "genero": r.get("primaryGenreName", ""),
                     "duracion": int((r.get("trackTimeMillis") or 0) / 1000),
-                    "portada": (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"),
-                    "anio": (r.get("releaseDate") or "")[:4]})
+                    "portada": r.get("_portada") or (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"),
+                    "anio": (r.get("releaseDate") or "")[:4], "album_deezer": r.get("_album_deezer")})
 
     def puntos(c):
         texto = _norm(" ".join(c["artistas"]) + " " + c["titulo"] + " " + c["album"])
@@ -300,7 +319,7 @@ def buscar_canciones(q):
         p = len(palabras & tokens) / max(1, len(palabras))
         art = set(_norm(" ".join(c["artistas"])).split())
         if art and art <= palabras:
-            p += 0.6  # el artista que escribiste
+            p += 2.0  # el artista que escribiste pesa más que todo lo demás
         bajo = (c["titulo"] + " " + " ".join(c["artistas"]) + " " + c["album"]).lower()
         if any(m in bajo and m not in q.lower() for m in malas):
             p -= 1.0
@@ -312,7 +331,18 @@ def buscar_canciones(q):
         return p
 
     orden = sorted(range(len(res)), key=lambda i: (-puntos(res[i]), i))
-    return [res[i] for i in orden][:30]
+    final, ya = [], {}
+    for i in orden:
+        c = res[i]
+        k = (_norm(" ".join(c["artistas"])), _norm(re.sub(r"\(.*?\)|\[.*?\]", "", c["titulo"])), _norm(c["titulo"]))
+        if k in ya:
+            previa = ya[k]
+            if not previa["genero"] and c["genero"]:
+                previa["genero"] = c["genero"]
+            continue
+        ya[k] = c
+        final.append(c)
+    return final[:30]
 
 
 def buscar_videos(q):
@@ -484,6 +514,14 @@ def descargar(lote, item, carpeta):
         if cancion:
             etiquetar(ruta, cancion)
             extra = {}
+            if not cancion.get("genero") and cancion.get("album_deezer"):
+                try:
+                    alb = json.loads(_bajar_texto(f"https://api.deezer.com/album/{int(cancion['album_deezer'])}"))
+                    gs = [g.get("name") for g in (alb.get("genres") or {}).get("data", []) if g.get("name")]
+                    if gs:
+                        cancion["genero"] = gs[0]
+                except Exception:
+                    pass
             if cancion.get("genero"):
                 extra["genero"] = cancion["genero"]
             if cancion.get("album"):
@@ -834,7 +872,8 @@ class Manejador(BaseHTTPRequestHandler):
                     cancion = {"titulo": c["titulo"].strip()[:200],
                                "artistas": [str(a)[:120] for a in (c.get("artistas") or []) if a][:5],
                                "album": str(c.get("album") or "")[:200], "genero": str(c.get("genero") or "")[:80],
-                               "duracion": int(c.get("duracion") or 0), "portada": str(c.get("portada") or "")[:500]}
+                               "duracion": int(c.get("duracion") or 0), "portada": str(c.get("portada") or "")[:500],
+                               "album_deezer": c.get("album_deezer") if isinstance(c.get("album_deezer"), int) else None}
                     lote = nuevo_lote(["cancion:" + cancion["titulo"]], kbps, cancion=cancion)
                     return self._json(lote)
                 urls = separar_urls(str(datos.get("url", "")))
