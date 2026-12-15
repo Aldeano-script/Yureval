@@ -105,6 +105,11 @@ class Tunel:
         self.publicado = 0
         self.fallos_cf = 0     # si Cloudflare falla seguido, se usa localhost.run (gratis, por SSH)
         self.intento = 0
+        try:  # empezar con el que funcionó la última vez: así reconecta en segundos al reabrir
+            if (self.dir / "tunel-ultimo.txt").read_text().strip() == "ssh":
+                self.fallos_cf = 2
+        except OSError:
+            pass
 
     def info(self):
         return {"estado": self.estado, "url": self.url, "error": self.error, "codigo": self.codigo,
@@ -143,13 +148,23 @@ class Tunel:
         self.intento += 1
         ssh = shutil.which("ssh") or (r"C:\Windows\System32\OpenSSH\ssh.exe" if os.path.exists(r"C:\Windows\System32\OpenSSH\ssh.exe") else None)
         if ssh and self.fallos_cf >= 2 and self.intento % 4 != 0:  # cada tanto se vuelve a probar Cloudflare
-            return self._abrir_ssh(ssh)
+            self._abrir_ssh(ssh)
+            self._recordar("ssh")
+            return
         try:
             self._abrir_cloudflare()
             self.fallos_cf = 0
+            self._recordar("cloudflare")
         except Exception:
             self.fallos_cf += 1
             raise
+
+    def _recordar(self, cual):
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            (self.dir / "tunel-ultimo.txt").write_text(cual)
+        except OSError:
+            pass
 
     def _abrir_ssh(self, ssh):
         """Respaldo: localhost.run da una dirección https sin cuenta, con el SSH que ya trae Windows."""
