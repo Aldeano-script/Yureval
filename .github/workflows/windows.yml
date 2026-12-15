@@ -2,7 +2,9 @@ name: Instalador de Windows
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+    paths-ignore: ["**.md", "LEEME.txt"]
   workflow_dispatch:
 
 permissions:
