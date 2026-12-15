@@ -21,6 +21,10 @@ except ImportError:  # pragma: no cover
     MP3 = None
 
 SIN_GENERO = "Sin género"
+# Categorías de YouTube que yt-dlp guarda como "género": no son géneros musicales.
+CATEGORIAS_YT = {"music", "entertainment", "people & blogs", "film & animation", "gaming", "comedy", "education",
+                 "howto & style", "news & politics", "nonprofits & activism", "science & technology", "sports",
+                 "travel & events", "autos & vehicles", "pets & animals", "shows", "trailers", "movies"}
 EXTENSIONES = {".mp3"}
 AGENTE = {"User-Agent": "Yureval/1.0 (biblioteca personal de musica)"}
 
@@ -104,6 +108,8 @@ class Biblioteca:
         if not artista and " - " in titulo:
             artista, titulo = [x.strip() for x in titulo.split(" - ", 1)]
         genero = re.sub(r"^\(\d+\)", "", genero).strip()
+        if genero.lower() in CATEGORIAS_YT:
+            genero = ""
         return {"titulo": titulo, "artista": artista, "album": album,
                 "genero": genero or SIN_GENERO, "duracion": round(duracion, 1), "portada": portada}
 
@@ -134,7 +140,7 @@ class Biblioteca:
                         meta["agregada"] = int(st.st_mtime * 1000)
                     vistos[cid] = dict(datos, id=cid, ruta=ruta, carpeta=os.path.dirname(rel),
                                        agregada=meta["agregada"])
-                    if not meta.get("buscado") and cid not in self.cola and (
+                    if not meta.get("buscado2") and cid not in self.cola and (
                             datos["genero"] == SIN_GENERO or not datos["portada"]):
                         self.cola.append(cid)
             cambio = set(vistos) != set(self.canciones) or any(
@@ -321,7 +327,7 @@ class Biblioteca:
                     ok = False
                 with self.candado:
                     if cid in self.db:
-                        self.db[cid]["buscado"] = True if ok else self.db[cid].get("intentos", 0) >= 2
+                        self.db[cid]["buscado2"] = True if ok else self.db[cid].get("intentos", 0) >= 2
                         self.db[cid]["intentos"] = self.db[cid].get("intentos", 0) + 1
                 try:
                     self.escanear()
@@ -333,7 +339,7 @@ class Biblioteca:
         with self.candado:
             for cid, c in self.canciones.items():
                 if c["genero"] == SIN_GENERO or not c["portada"]:
-                    self.db.setdefault(cid, {})["buscado"] = False
+                    self.db.setdefault(cid, {})["buscado2"] = False
                     self.db[cid]["intentos"] = 0
         self.escanear()
 

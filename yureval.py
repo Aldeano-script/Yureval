@@ -268,6 +268,10 @@ def buscar_canciones(q):
     url = "https://itunes.apple.com/search?" + urlencode(
         {"term": q, "entity": "song", "limit": 25, "country": "MX", "lang": "es_mx"})
     datos = json.loads(_bajar_texto(url))
+    from biblioteca import _norm
+    palabras = set(_norm(q).split())
+    malas = ("lullaby", "cuna", "instrumental", "karaoke", "tribute", "cover", "piano version", "made famous",
+             "originally performed", "8 bit", "8-bit", "music box", "cajita", "remake")
     res = []
     for r in datos.get("results", []):
         if r.get("kind") != "song" or not r.get("trackName"):
@@ -277,7 +281,21 @@ def buscar_canciones(q):
                     "duracion": int((r.get("trackTimeMillis") or 0) / 1000),
                     "portada": (r.get("artworkUrl100") or "").replace("100x100bb", "600x600bb"),
                     "anio": (r.get("releaseDate") or "")[:4]})
-    return res
+
+    def puntos(c):
+        texto = _norm(" ".join(c["artistas"]) + " " + c["titulo"] + " " + c["album"])
+        tokens = set(texto.split())
+        p = len(palabras & tokens) / max(1, len(palabras))
+        art = set(_norm(" ".join(c["artistas"])).split())
+        if art and art <= palabras:
+            p += 0.6  # el artista que escribiste
+        bajo = (c["titulo"] + " " + " ".join(c["artistas"]) + " " + c["album"]).lower()
+        if any(m in bajo and m not in q.lower() for m in malas):
+            p -= 1.0
+        return p
+
+    orden = sorted(range(len(res)), key=lambda i: (-puntos(res[i]), i))
+    return [res[i] for i in orden]
 
 
 def buscar_videos(q):
@@ -341,7 +359,8 @@ def procesar(lote):
             try:
                 nombre, pistas = lista_spotify(sl.group(1).lower(), sl.group(2)) if sl else lista_youtube(url)
                 g = len(lote["listas"])
-                lote["listas"].append({"nombre": nombre, "url": url, "playlist": ""})
+                pl = BIB.guardar_playlist({"nombre": nombre, "canciones": []})
+                lote["listas"].append({"nombre": nombre, "url": url, "playlist": pl["id"]})
                 nuevos = [nuevo_item(p["url"], p["titulo"], g) for p in pistas]
                 items[i:i + 1] = nuevos
                 continue
@@ -352,13 +371,14 @@ def procesar(lote):
                 continue
         descargar(lote, item, carpeta)
         i += 1
-    # crear en la biblioteca las playlists que venían de YouTube o Spotify
+    # completar en la biblioteca las playlists que venían de YouTube o Spotify, en su orden original
     BIB.escanear()
     for g, lista in enumerate(lote["listas"]):
         ids = [it["id"] for it in items if it.get("grupo") == g and it["estado"] == "listo" and it["id"]]
-        if ids:
-            pl = BIB.guardar_playlist({"nombre": lista["nombre"], "canciones": list(dict.fromkeys(ids))})
-            lista["playlist"] = pl["id"]
+        try:
+            BIB.guardar_playlist({"canciones": list(dict.fromkeys(ids))}, lista["playlist"])
+        except KeyError:
+            pass
     ok = sum(1 for it in items if it["estado"] == "listo")
     lote["estado"] = "terminado"
     lote["resumen"] = f"{ok} de {len(items)} audios listos"
@@ -473,6 +493,12 @@ def descargar(lote, item, carpeta):
         item["estado"] = "listo"
         try:
             BIB.escanear()
+            g = item.get("grupo")
+            if g is not None and g < len(lote["listas"]) and lote["listas"][g].get("playlist"):
+                pid = lote["listas"][g]["playlist"]
+                pl = next((p for p in BIB.lista_playlists() if p["id"] == pid), None)
+                if pl is not None and item["id"] not in pl["canciones"]:
+                    BIB.guardar_playlist({"canciones": pl["canciones"] + [item["id"]]}, pid)
         except Exception:
             pass
     except Exception as e:  # noqa: BLE001
