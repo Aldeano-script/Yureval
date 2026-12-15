@@ -246,3 +246,12 @@ input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%;bac
 .btn.peligro{color:#ff6b6b;border-color:rgba(255,107,107,.45)}
 .btn.peligro:hover{background:rgba(255,107,107,.12)}
 .prog.pausa .bar-p b{background:#9aa0a6}
+/* iPhone como app (pantalla completa): respetar la barra de estado y la barra de inicio */
+.top{padding-top:calc(14px + env(safe-area-inset-top))}
+.full{padding-top:calc(16px + env(safe-area-inset-top))}
+@media (max-width:820px){
+  .app{position:fixed;inset:0;height:auto;grid-template-rows:minmax(0,1fr) var(--bar) calc(var(--nav) + env(safe-area-inset-bottom))}
+  .top{padding-top:calc(12px + env(safe-area-inset-top))}
+  .mnav{align-items:flex-start;padding-top:6px}
+  .toast{bottom:calc(var(--bar) + var(--nav) + env(safe-area-inset-bottom) + 18px)}
+}

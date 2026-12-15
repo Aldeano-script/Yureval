@@ -1638,29 +1638,47 @@ def _limpio(c):
     return re.sub(r"[^A-Z0-9]", "", str(c or "").upper())
 
 
+def _archivos_codigo():
+    return [DESTINO / ".yureval-codigo", DESTINO / ".yureval" / "codigo-respaldo"]
+
+
+def _guardar_codigo(c):
+    """Se guarda en dos archivos y de forma segura: un apagón a medio guardar no lo cambia."""
+    for ruta in _archivos_codigo():
+        try:
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ruta.with_name(ruta.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(c)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, ruta)
+        except OSError:
+            pass
+
+
 def leer_codigo():
-    ruta = DESTINO / ".yureval-codigo"
-    try:
-        c = ruta.read_text().strip()
-        if len(_limpio(c)) == 12:
-            return c
-    except OSError:
-        pass
+    validos = []
+    for ruta in _archivos_codigo():
+        try:
+            c = ruta.read_text(encoding="utf-8", errors="ignore").strip()
+            if len(_limpio(c)) == 12:
+                validos.append(c)
+        except OSError:
+            pass
+    if validos:
+        if len(validos) < 2 or validos[0] != validos[1]:
+            _guardar_codigo(validos[0])  # repara el archivo que falte o esté dañado
+        return validos[0]
     c = nuevo_codigo()
-    try:
-        ruta.write_text(c)
-    except OSError:
-        pass
+    _guardar_codigo(c)
     return c
 
 
 def cambiar_codigo():
     global CODIGO
     CODIGO = nuevo_codigo()
-    try:
-        (DESTINO / ".yureval-codigo").write_text(CODIGO)
-    except OSError:
-        pass
+    _guardar_codigo(CODIGO)
     if TUNEL:
         TUNEL.codigo = CODIGO
         if TUNEL.url:

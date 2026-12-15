@@ -6,6 +6,7 @@ se abre Yureval, así que la laptop la publica en un canal privado de ntfy.sh cu
 código: el celular solo necesita el código para encontrar su laptop.
 """
 import hashlib
+import json
 import os
 import platform
 import re
@@ -21,7 +22,7 @@ from pathlib import Path
 
 ALFABETO = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 BASE = "https://github.com/cloudflare/cloudflared/releases/latest/download/"
-URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+URL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")  # api.trycloudflare.com sale en los errores: no es un túnel
 
 
 def nuevo_codigo():
@@ -156,18 +157,42 @@ class Tunel:
         if not self.url:
             raise RuntimeError("Cloudflare no dio una dirección para el túnel.")
         threading.Thread(target=lambda: [None for _ in iter(self.proceso.stderr.readline, b"")], daemon=True).start()
-        # esperar a que la dirección ya responda en internet
-        for _ in range(20):
+        # esperar a que Cloudflare publique la dirección (si no, el celular recibiría una dirección muerta)
+        if not self._activo(90):
+            raise RuntimeError("Cloudflare no activó la dirección del túnel. Reintentando con otra…")
+        for _ in range(3):
             try:
                 with urllib.request.urlopen(urllib.request.Request(
                         self.url + "/api/info?k=" + self.codigo, headers=self.agente), timeout=10) as r:
                     if r.status == 200:
                         break
             except Exception:
-                time.sleep(2)
+                time.sleep(3)
         self.estado = "listo"
         self.error = ""
         self._publicar()
+
+    def _activo(self, segundos):
+        """Pregunta a un DNS público (sin la caché de Windows) si el nombre del túnel ya existe."""
+        nombre = self.url.split("//", 1)[1]
+        fin = time.time() + segundos
+        time.sleep(3)
+        while time.time() < fin:
+            for dns in ("https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"):
+                try:
+                    req = urllib.request.Request(f"{dns}?name={nombre}&type=A",
+                                                 headers=dict(self.agente, Accept="application/dns-json"))
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        d = json.loads(r.read().decode("utf-8", "replace"))
+                    if d.get("Status") == 0 and d.get("Answer"):
+                        return True
+                    break
+                except Exception:
+                    continue
+            if self.proceso and self.proceso.poll() is not None:
+                return False
+            time.sleep(4)
+        return False
 
     def _publicar(self):
         try:
