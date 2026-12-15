@@ -397,6 +397,55 @@ async function probarBase(base, codigo) {
     return d && d.app === 'Yureval' ? 'ok' : 'no';
   } catch (e) { return 'no'; }
 }
+/* Cada vez que la laptop abre Yureval, su dirección de internet cambia. El teléfono escucha el aviso
+   (ntfy) y se cambia solo a la dirección nueva; si se pierde la conexión, la vuelve a buscar sola. */
+const Reconexion = {
+  fuente: null, canal: '', timer: null,
+  async iniciar() {
+    const codigo = localStorage.getItem('y-codigo'); if (!codigo || S.modo === 'laptop') return;
+    const canal = await canalDe(codigo);
+    if (canal !== this.canal) {
+      try { this.fuente?.close(); } catch (e) {}
+      this.canal = canal;
+      try {
+        this.fuente = new EventSource('https://ntfy.sh/' + canal + '/sse');
+        this.fuente.onmessage = ev => {
+          try { const m = JSON.parse(ev.data); if (m.event === 'message' && /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|lhr\.life)$/.test(m.message) && m.message !== Red.base) this.probarNueva(m.message); } catch (e) {}
+        };
+      } catch (e) {}
+    }
+    if (!this.timer) this.timer = setInterval(() => this.revisar(), 30000);
+  },
+  async probarNueva(base) {
+    const codigo = localStorage.getItem('y-codigo'); if (!codigo) return;
+    for (let i = 0; i < 6; i++) {   // la dirección nueva puede tardar unos segundos en responder
+      if (await probarBase(base, codigo) === 'ok') { this.usar(base, codigo); return; }
+      await sleep(5000);
+    }
+  },
+  usar(base, codigo) {
+    const antes = Red.estado;
+    Red.base = base; Red.k = codigo.trim().toUpperCase(); Red.estado = 'ok';
+    localStorage.setItem('y-base', base);
+    if (antes !== 'ok') toast('Conectado con tu laptop');
+    pintarNav();
+    if (['buscar', 'videos', 'importar', 'migrar'].includes((location.hash.slice(1) || 'inicio').split('/')[0]) && !$('.shade')) render();
+  },
+  async revisar(forzar) {
+    const codigo = localStorage.getItem('y-codigo');
+    if (!codigo || document.visibilityState !== 'visible' || this.revisando) return;
+    this.revisando = true;
+    try {
+      if (Red.estado === 'ok' && Red.base) {
+        if (!forzar) return;
+        if (await probarBase(Red.base, codigo) === 'ok') return;
+      }
+      const antes = Red.estado;
+      if (await conectarLaptop(codigo, true)) { if (antes !== 'ok') this.usar(Red.base, codigo); }
+    } catch (e) {} finally { this.revisando = false; }
+  },
+};
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S && S.modo !== 'laptop') { Reconexion.iniciar(); Reconexion.revisar(true); } });
 async function conectarLaptop(codigo, silencioso) {
   codigo = String(codigo || '').trim().toUpperCase();
   if (S.modo === 'laptop' || !codigo) return false;
@@ -407,7 +456,7 @@ async function conectarLaptop(codigo, silencioso) {
   if (res !== 'ok') {
     try {
       const t = await (await fetch('https://ntfy.sh/' + await canalDe(codigo) + '/json?poll=1&since=all', {cache: 'no-store'})).text();
-      const msgs = t.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(m => m && m.event === 'message' && /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(m.message));
+      const msgs = t.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(m => m && m.event === 'message' && /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|lhr\.life)$/.test(m.message));
       base = msgs.length ? msgs[msgs.length - 1].message : null;
     } catch (e) { base = null; }
     res = base ? await probarBase(base, codigo) : 'no';
@@ -416,7 +465,7 @@ async function conectarLaptop(codigo, silencioso) {
     Red.base = base; Red.k = codigo; Red.estado = 'ok';
     localStorage.setItem('y-codigo', codigo); localStorage.setItem('y-base', base);
     if (!silencioso) toast('Conectado con tu laptop');
-    pintarNav(); return true;
+    pintarNav(); Reconexion.iniciar(); return true;
   }
   Red.base = ''; Red.estado = res === 'codigo' ? 'codigo' : 'no';
   if (!silencioso) throw new Error(res === 'codigo' ? 'Ese código no es el de tu laptop. Revísalo en la laptop, en “Pasar al celular”.' : 'No encontré tu laptop. Abre Yureval en la laptop (con internet) y vuelve a intentarlo.');
@@ -1849,6 +1898,13 @@ async function abrirVideo(x, lista) {
     const mix = (d.canciones || []).filter(r => r.url).map(r => ({vid: vidDe(r.url), titulo: r.titulo, canal: r.canal, duracion: r.duracion, miniatura: r.miniatura, url: r.url})).filter(y => y.vid && y.vid !== x.vid);
     rec = [...mix, ...rec.filter(y => !mix.some(m => m.vid === y.vid))];
   } catch (e) {}
+  if (rec.length < 8 && o.isConnected) {  // videos que no son música: no hay "mix", se buscan parecidos por título y canal
+    try {
+      const d = await Red.pedir('api/videos?q=' + encodeURIComponent(x.titulo.replace(/[|#].*$/, '').slice(0, 80)));
+      const mas = [...(d.canal?.videos || []), ...(d.videos || [])].filter(y => y.vid !== x.vid && !rec.some(r => r.vid === y.vid));
+      rec = rec.concat(mas.slice(0, 16));
+    } catch (e) {}
+  }
   if (!o.isConnected) return;
   const box = o.querySelector('[data-rec]');
   box.innerHTML = rec.length ? rec.map((y, i) => tarjetaVideo(y, i, 'r')).join('') : '<p class="small">No encontré recomendados.</p>';
@@ -1878,6 +1934,7 @@ async function abrirVideo(x, lista) {
   try { await cargar(); } catch (e) { $('#view').innerHTML = '<div class="empty"><strong>No pude abrir tu biblioteca</strong>' + esc(e.message) + '</div>'; return; }
   if (S.modo === 'celular' && localStorage.getItem('y-codigo')) {
     Red.estado = 'buscando';
+    Reconexion.iniciar();
     conectarLaptop(localStorage.getItem('y-codigo'), true).then(ok => { if (ok && E.canciones.some(c => !c.portada) || ['buscar', 'importar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) { render(); if (P.actual()) P.pintarInfo(); } }).catch(() => {});
   }
   await render();
