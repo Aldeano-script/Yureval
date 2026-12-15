@@ -33,7 +33,7 @@ PUERTO = int(os.environ.get("YUREVAL_PUERTO", "8777"))
 BITRATES = {"320", "256", "192", "128"}
 
 sys.path.insert(0, str(AQUI))
-from biblioteca import Biblioteca, _id as id_de_rel, _norm  # noqa: E402
+from biblioteca import Biblioteca, _id as id_de_rel, _norm, _limpiar_titulo, _titulo_base, _artistas_de  # noqa: E402
 import migrar  # noqa: E402
 from tunel import Tunel, nuevo_codigo  # noqa: E402
 
@@ -454,15 +454,30 @@ def lista_apple(url):
 
 
 def ya_en_biblioteca(cancion):
-    """Si la canción ya está en la biblioteca, su id (para no descargarla dos veces)."""
-    t = _norm(re.sub(r"\(.*?\)|\[.*?\]", "", cancion["titulo"]))
-    a = _norm((cancion.get("artistas") or [""])[0])
+    """Si la canción ya está en la biblioteca (mismo título y mismo artista), su id: así no se descarga dos veces."""
+    t = _titulo_base(cancion.get("titulo"))
+    arts = set()
+    for a in cancion.get("artistas") or []:
+        arts |= _artistas_de(a)
     if not t:
         return None
+    BIB.escanear()
     with BIB.candado:
         for cid, c in BIB.canciones.items():
-            if _norm(re.sub(r"\(.*?\)|\[.*?\]", "", c["titulo"])) == t and (not a or a in _norm(c["artista"])):
+            if _titulo_base(c["titulo"]) != t:
+                continue
+            suyos = _artistas_de(c["artista"])
+            if (not arts and not suyos) or arts & suyos or any(a in _norm(c["artista"]) for a in arts):
                 return cid
+    return None
+
+
+def cancion_de_titulo(texto):
+    """Convierte un título de video como "Artista - Canción (Video Oficial)" en {titulo, artistas}."""
+    texto = _limpiar_titulo(texto or "")
+    if " - " in texto:
+        a, t = texto.split(" - ", 1)
+        return {"titulo": t.strip(), "artistas": [a.strip()]}
     return None
 
 
@@ -692,13 +707,41 @@ def nuevo_item(url, titulo="", grupo=None, cancion=None):
     return it
 
 
+class Detenido(Exception):
+    """El usuario detuvo o descartó la importación."""
+
+
+def _revisar_control(lote):
+    if lote.get("control"):
+        raise Detenido()
+
+
 def procesar(lote):
     carpeta = Path(lote["carpeta"])
-    lote["estado"] = "trabajando"
-    lote["inicio"] = time.time()
+    with CANDADO:
+        if lote.get("control") == "descartar" or lote["estado"] == "descartado":
+            return
+        if lote.get("control") == "pausa":
+            lote["estado"] = "pausado"
+            return
+        lote["estado"] = "trabajando"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    lote.setdefault("inicio", time.time())
+    if lote.get("pausado_en"):  # el tiempo en pausa no cuenta
+        lote["inicio"] += time.time() - lote.pop("pausado_en")
     items = lote["items"]
-    i = 0
+    i = lote.get("pos", 0)
     while i < len(items):
+        lote["pos"] = i
+        with CANDADO:
+            control = lote.get("control")
+            if control == "pausa":
+                lote["estado"] = "pausado"
+                lote["pausado_en"] = time.time()
+                return
+        if control == "descartar":
+            descartar_lote(lote)
+            return
         item = items[i]
         url = item["url"]
         sl = SPOTIFY_LISTA_RE.search(url)
@@ -725,8 +768,10 @@ def procesar(lote):
                 item["error"] = mensaje_error(e)
                 i += 1
                 continue
-        descargar(lote, item, carpeta)
+        if descargar(lote, item, carpeta) == "detenido":
+            continue  # se vuelve a revisar el control: pausa o descarte
         i += 1
+    lote["pos"] = i
     # completar en la biblioteca las playlists que venían de YouTube o Spotify, en su orden original
     BIB.escanear()
     for g, lista in enumerate(lote["listas"]):
@@ -742,15 +787,32 @@ def procesar(lote):
     except OSError:
         pass
     ok = sum(1 for it in items if it["estado"] == "listo")
-    lote["estado"] = "terminado"
+    with CANDADO:
+        if lote.get("control") == "descartar":
+            descartar_lote(lote)
+            return
+        lote["estado"] = "terminado"
+        lote.pop("control", None)
     lote["fin"] = time.time()
     lote["resumen"] = f"{ok} de {len(items)} audios listos"
 
 
 def descargar(lote, item, carpeta):
     item["estado"] = "descargando"
+    try:
+        return _descargar(lote, item, carpeta)
+    except Detenido:
+        pass
+    except Exception:
+        if not lote.get("control"):
+            raise
+    item.update(estado="en cola", progreso=0.0, error="")  # se baja otra vez al reanudar
+    return "detenido"
 
+
+def _descargar(lote, item, carpeta):
     def progreso(d):
+        _revisar_control(lote)
         if d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             if total:
@@ -766,6 +828,9 @@ def descargar(lote, item, carpeta):
     vid_previo = None if (cancion or sp) else vid_de(url)
     if vid_previo:
         existente = BIB.por_video(vid_previo)
+        if not existente and item.get("titulo"):  # videos de una playlist: su título ya dice artista y canción
+            supuesta = cancion_de_titulo(item["titulo"])
+            existente = ya_en_biblioteca(supuesta) if supuesta else None
         if existente:
             item.update(estado="listo", progreso=1.0, id=existente, ya_estaba=True,
                         titulo=(BIB.canciones.get(existente) or {}).get("titulo") or item["titulo"])
@@ -780,6 +845,7 @@ def descargar(lote, item, carpeta):
             item.update(estado="listo", progreso=1.0, id=existente, ya_estaba=True)
             _a_su_playlist(lote, item)
             return
+    _revisar_control(lote)
     if cancion:
         try:
             item["estado"] = "buscando la canción"
@@ -802,6 +868,11 @@ def descargar(lote, item, carpeta):
             cancion = datos_spotify(sp.group(1))
             nombre = (", ".join(cancion["artistas"]) + " - " if cancion["artistas"] else "") + cancion["titulo"]
             item["titulo"] = nombre
+            existente = ya_en_biblioteca(cancion)
+            if existente:
+                item.update(estado="listo", progreso=1.0, id=existente, ya_estaba=True)
+                _a_su_playlist(lote, item)
+                return
             url = buscar_en_youtube(cancion)
             plantilla = nombre_seguro(nombre).replace("%", "%%") + ".%(ext)s"
             item["estado"] = "descargando"
@@ -897,9 +968,73 @@ def descargar(lote, item, carpeta):
         item["progreso"] = 1.0
         item["estado"] = "listo"
         _a_su_playlist(lote, item)
+    except Detenido:
+        raise
     except Exception as e:  # noqa: BLE001
+        if lote.get("control"):
+            raise Detenido() from e
         item["estado"] = "error"
         item["error"] = mensaje_error(e)
+
+
+def descartar_lote(lote):
+    """Descarta la importación: borra lo que se bajó en ella y las playlists nuevas que creó.
+    Las canciones que ya tenías antes no se tocan."""
+    lote["estado"] = "descartando"
+    carpeta = Path(lote["carpeta"])
+    try:
+        if carpeta.resolve().parent == DESTINO.resolve() and carpeta.exists():
+            shutil.rmtree(carpeta, ignore_errors=True)
+    except OSError:
+        pass
+    for lista in lote.get("listas", []):
+        if not lista.get("fija") and lista.get("playlist"):
+            try:
+                BIB.borrar_playlist(lista["playlist"])
+            except Exception:
+                pass
+    try:
+        BIB.escanear()
+    except Exception:
+        pass
+    for it in lote["items"]:
+        if it["estado"] != "listo" or not it.get("ya_estaba"):
+            it.update(estado="descartada", progreso=0.0)
+    lote["estado"] = "descartado"
+    lote.pop("control", None)
+    lote["fin"] = time.time()
+    lote["resumen"] = "Importación descartada"
+
+
+def controlar_lote(lote_id, accion):
+    with CANDADO:
+        lote = LOTES.get(lote_id)
+        if not lote:
+            raise KeyError(lote_id)
+        estado = lote["estado"]
+        if estado in ("terminado", "descartado", "descartando"):
+            return lote
+        if accion == "detener":
+            lote["control"] = "pausa"
+            if estado == "en cola":
+                lote["estado"] = "pausado"
+                lote["pausado_en"] = time.time()
+        elif accion == "reanudar":
+            if lote.get("control") == "pausa":
+                lote.pop("control", None)
+                if estado == "pausado":
+                    lote["estado"] = "en cola"
+                    COLA.put(lote_id)
+        elif accion == "descartar":
+            lote["control"] = "descartar"
+            if estado == "trabajando":
+                return lote  # el que descarga lo descarta en cuanto vea la señal
+            lote["estado"] = "descartando"
+        else:
+            raise ValueError(accion)
+    if accion == "descartar":
+        descartar_lote(lote)
+    return lote
 
 
 def _asegurar_portada(cid, ruta, vid):
@@ -1191,7 +1326,7 @@ class Manejador(BaseHTTPRequestHandler):
             return self._json({"ok": True, "app": "Yureval", "carpeta": str(DESTINO),
                                "ffmpeg": bool(FFMPEG), "yt_dlp": yt_dlp.version.__version__,
                                "red": f"http://{ip}:{PUERTO_REAL}/celular?k={CLAVE}" if ip and RED else None,
-                               "app_celular": APP_CELULAR})
+                               "app_celular": APP_CELULAR, "duplicados": avisar_duplicados()})
         if ruta == "/api/biblioteca":
             return self._json(BIB.lista())
         if ruta == "/api/playlists":
@@ -1425,6 +1560,12 @@ class Manejador(BaseHTTPRequestHandler):
                         return self._json({"error": "Falta la canción o el enlace."}, 400)
                     items = [nuevo_item(urls[0], "", 0 if listas else None)]
                 return self._json(nuevo_lote(None, kbps, items=items, listas=listas))
+            m = re.fullmatch(r"/api/lote/([0-9a-f]{12})/(detener|reanudar|descartar)", ruta)
+            if m:
+                try:
+                    return self._json(resumen_lote(controlar_lote(m.group(1), m.group(2))))
+                except KeyError:
+                    return self._json({"error": "No existe"}, 404)
             m = re.fullmatch(r"/api/lote/([0-9a-f]{12})/abrir", ruta)
             if m:
                 lote = self._lote(m.group(1))
@@ -1484,7 +1625,7 @@ MIGRACIONES = {}
 # ---------------- acceso del celular por internet ----------------
 REMOTO_GET = re.compile(r"^/api/(info|buscar|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
                         r"portada/[0-9a-f]{16}|cancion/[0-9a-f]{16}|lote/[0-9a-f]{12}|playlists/[0-9a-f]{12}/portada)$")
-REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar|lote|migrar|migrar/leer)$")
+REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar|lote|migrar|migrar/leer|lote/[0-9a-f]{12}/(?:detener|reanudar|descartar))$")
 CODIGO = ""
 TUNEL = None
 FALLOS = []
@@ -1583,6 +1724,7 @@ APP_CELULAR = os.environ.get("YUREVAL_APP_CELULAR", "https://aldeano-script.gith
 RED = os.environ.get("YUREVAL_SOLO_LOCAL") != "1"
 PUERTO_REAL = PUERTO
 BIB = None
+DUPLICADOS = []  # copias repetidas que se borraron al abrir Yureval (se avisan una vez)
 CLAVE = ""
 
 
@@ -1616,13 +1758,30 @@ def iniciar_remoto():
     TUNEL.iniciar()
 
 
+def avisar_duplicados():
+    lista = list(DUPLICADOS)
+    DUPLICADOS.clear()
+    return lista
+
+
+def quitar_duplicados():
+    try:
+        borradas = BIB.limpiar_duplicados()
+    except Exception as e:  # no impide abrir Yureval
+        print("  No pude revisar las canciones repetidas:", e)
+        return
+    DUPLICADOS.extend(borradas)
+    for b in borradas:
+        print(f"  Copia repetida eliminada: {b['archivo']}  (se queda {b['queda']})")
+
+
 def main():
     global BIB, PUERTO_REAL, CLAVE, CODIGO
     DESTINO.mkdir(parents=True, exist_ok=True)
     CLAVE = clave_red()
     CODIGO = leer_codigo()
     BIB = Biblioteca(DESTINO)
-    threading.Thread(target=BIB.escanear, daemon=True).start()
+    quitar_duplicados()
     for _ in range(2):  # dos descargas a la vez: una canción suelta no espera a una playlist larga
         threading.Thread(target=trabajador, daemon=True).start()
     servidor = None

@@ -45,6 +45,21 @@ def _norm(t):
     return re.sub(r"[^a-z0-9]+", " ", t).strip()
 
 
+def _titulo_base(t):
+    t = _limpiar_titulo(t or "")
+    t = re.sub(r"\(.*?\)|\[.*?\]", "", t)
+    t = re.sub(r"\s+(feat|ft)\.?\s.*$", "", t, flags=re.I)
+    return _norm(t)
+
+
+def _artistas_de(texto):
+    texto = re.sub(r"\s*-\s*topic$|vevo$", "", texto or "", flags=re.I)
+    return {_norm(x) for x in re.split(r"\s*(?:,|&|;|\by\b|\band\b|\bfeat\.?|\bft\.?|\bx\b)\s*", texto) if _norm(x)}
+
+
+VARIANTES = r"\b(remix|rmx|mix|live|en vivo|vivo|acoustic|acustic[oa]|version|edit|sped|slowed|reverb|instrumental|karaoke|cover|demo|remaster\w*|extended|radio|unplugged|mashup|bootleg)\b"
+
+
 def _parecido(a, b):
     a, b = _norm(a), _norm(b)
     if not a or not b:
@@ -403,6 +418,71 @@ class Biblioteca:
                         and abs((o["duracion"] or 0) - (c["duracion"] or 0)) <= 4:
                     return oid
         return None
+
+    def limpiar_duplicados(self):
+        """Borra las copias repetidas (mismo título, mismo artista y duración ±5 s). Deja una sola:
+        la que tiene portada y, entre ellas, la más antigua. Las playlists pasan a usar la que se queda."""
+        self.escanear()
+        borradas = []
+        with self.candado:
+            grupos = {}
+            for cid, c in self.canciones.items():
+                titulo, artista = c["titulo"], c["artista"]
+                if not artista and " - " in titulo:
+                    artista, titulo = titulo.split(" - ", 1)
+                t = _titulo_base(titulo)
+                if t:  # una versión distinta (remix, en vivo, acústica…) no es una copia
+                    variante = " ".join(sorted(set(re.findall(VARIANTES, _norm(titulo)))))
+                    grupos.setdefault((t, variante), []).append((cid, _artistas_de(artista), c))
+            cambios = {}
+            for lista in grupos.values():
+                if len(lista) < 2:
+                    continue
+                lista.sort(key=lambda x: (not x[2].get("portada"), x[2].get("agregada") or 0, x[2]["ruta"]))
+                quedan = []
+                for cid, arts, c in lista:
+                    igual = next((q for q in quedan if (arts & q[1] or (not arts and not q[1]))
+                                  and abs((c["duracion"] or 0) - (q[2]["duracion"] or 0)) <= 5), None)
+                    if igual is None:
+                        quedan.append((cid, arts, c))
+                    else:
+                        cambios[cid] = igual[0]
+            for cid, queda in cambios.items():
+                c = self.canciones[cid]
+                try:
+                    os.remove(c["ruta"])
+                except OSError:
+                    continue
+                borradas.append({"id": cid, "titulo": c["titulo"], "artista": c["artista"],
+                                 "archivo": os.path.relpath(c["ruta"], self.carpeta),
+                                 "queda": os.path.relpath(self.canciones[queda]["ruta"], self.carpeta)})
+            if borradas:
+                hechos = {b["id"]: cambios[b["id"]] for b in borradas}
+                for pl in self.playlists:
+                    nuevas = []
+                    for x in pl.get("canciones", []):
+                        x = hechos.get(x, x)
+                        if x not in nuevas:
+                            nuevas.append(x)
+                    pl["canciones"] = nuevas
+                self._guardar(self.archivo_pl, self.playlists)
+                try:
+                    reg = self.carpeta / ".yureval" / "duplicados-eliminados.txt"
+                    reg.parent.mkdir(parents=True, exist_ok=True)
+                    with open(reg, "a", encoding="utf-8") as f:
+                        for b in borradas:
+                            f.write(f"{time.strftime('%Y-%m-%d %H:%M')}\t{b['archivo']}\t(se queda {b['queda']})\n")
+                except OSError:
+                    pass
+        if borradas:
+            for carpeta in {os.path.dirname(os.path.join(self.carpeta, b["archivo"])) for b in borradas}:
+                try:
+                    if Path(carpeta) != self.carpeta and not any(Path(carpeta).iterdir()):
+                        os.rmdir(carpeta)
+                except OSError:
+                    pass
+            self.escanear()
+        return borradas
 
     # ---------- portadas de playlists ----------
     def _dir_portadas(self):

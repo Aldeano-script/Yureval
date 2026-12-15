@@ -219,6 +219,27 @@ const Local = {
     return c;
   },
   async subir(blob, nombre) { const m = await leerID3(blob, nombre); return (await this.agregar(m, blob, m.imagen)).id; },
+  /* Borra las copias repetidas del teléfono (mismo título, mismo artista, duración ±5 s) y deja una sola:
+     la que tiene portada y, entre ellas, la más antigua. Las playlists pasan a usar la que se queda. */
+  async limpiarDuplicados() {
+    const cs = (await this.todos('canciones')).sort((a, b) => (!a.portada - !b.portada) || (a.agregada - b.agregada));
+    const quedan = [], cambio = new Map();
+    for (const c of cs) {
+      let t = c.titulo, ar = c.artista;
+      if (!ar && t.includes(' - ')) [ar, t] = [t.slice(0, t.indexOf(' - ')), t.slice(t.indexOf(' - ') + 3)];
+      const tb = tituloBase(t) + '|' + [...new Set(clave(t).match(/\b(remix|rmx|mix|live|en vivo|vivo|acoustic|acustic[oa]|version|edit|sped|slowed|reverb|instrumental|karaoke|cover|demo|remaster\w*|extended|radio|unplugged|mashup|bootleg)\b/g) || [])].sort().join(' '), as = artistasDe(ar);
+      if (tb.startsWith('|')) continue;
+      const igual = quedan.find(q => q.tb === tb && ([...as].some(x => q.as.has(x)) || (!as.size && !q.as.size)) && Math.abs((c.duracion || 0) - (q.c.duracion || 0)) <= 5);
+      if (igual) cambio.set(c.id, igual.c.id); else quedan.push({tb, as, c});
+    }
+    if (!cambio.size) return [];
+    for (const id of cambio.keys()) for (const st of ['canciones', 'audio', 'portadas']) await this.tx(st, 'readwrite', s => s.delete(id));
+    for (const p of await this.playlists()) {
+      const n = []; for (let x of p.canciones || []) { x = cambio.get(x) || x; if (!n.includes(x)) n.push(x); }
+      if (n.join() !== (p.canciones || []).join()) { p.canciones = n; await this.tx('playlists', 'readwrite', s => s.put(p, p.id)); }
+    }
+    return cs.filter(c => cambio.has(c.id));
+  },
 };
 
 /* ---------------- lectura de etiquetas ID3 (celular) ---------------- */
@@ -328,6 +349,19 @@ const E = {canciones: [], porId: new Map(), web: new Map(), generos: [], playlis
 const C = id => E.porId.get(id) || E.web.get(id);   // canción de tu biblioteca o canción en línea
 const clave = t => String(t || '').replace(/['’`´]/g, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const claveCancion = (artista, titulo) => clave(String(artista || '').split(',')[0]) + '|' + clave(String(titulo || '').replace(/\(.*?\)|\[.*?\]/g, ''));
+const tituloBase = t => clave(String(t || '').replace(/[\(\[][^\)\]]*(official|oficial|video|lyric|letra|audio|visuali[sz]er|hd|4k|mv)[^\)\]]*[\)\]]/gi, '').replace(/\(.*?\)|\[.*?\]/g, '').replace(/\s+(feat|ft)\.?\s.*$/i, ''));
+const artistasDe = t => new Set(String(t || '').replace(/\s*-\s*topic$|vevo$/i, '').split(/\s*(?:,|&|;|\by\b|\band\b|\bfeat\.?|\bft\.?|\bx\b)\s*/i).map(clave).filter(Boolean));
+/* ¿ya está esta canción en la biblioteca? (mismo título y mismo artista) */
+function yaTengo(titulo, artistas) {
+  const t = tituloBase(titulo); if (!t) return null;
+  const a = new Set(); for (const x of [].concat(artistas || [])) for (const y of artistasDe(x)) a.add(y);
+  return E.canciones.find(c => {
+    if (tituloBase(c.titulo) !== t) return false;
+    const s = artistasDe(c.artista);
+    return (!a.size && !s.size) || [...a].some(x => s.has(x) || clave(c.artista).includes(x));
+  }) || null;
+}
+const YA = 'Ya se ha descargado con anterioridad';
 const vidDe = u => { const m = String(u || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/); return m ? m[1] : null; };
 
 /* ---------------- conexión con la laptop (descargar y escuchar en línea) ----------------
@@ -389,7 +423,7 @@ async function conectarLaptop(codigo, silencioso) {
 /* canciones en línea: se escuchan sin descargarlas */
 function cancionWeb(r) {
   const esVideo = !!r.url && !r.artistas;
-  const tengo = esVideo ? null : E.canciones.find(c => claveCancion(c.artista, c.titulo) === claveCancion((r.artistas || [])[0], r.titulo));
+  const tengo = esVideo ? null : yaTengo(r.titulo, r.artistas);
   if (tengo) return tengo;
   const id = 'w:' + (esVideo ? 'yt|' + (vidDe(r.url) || r.url) : claveCancion((r.artistas || [])[0], r.titulo));
   if (!E.web.has(id)) E.web.set(id, {id, web: true, titulo: r.titulo || 'Sin título', artista: esVideo ? (r.canal || 'YouTube') : (r.artistas || []).join(', '),
@@ -471,11 +505,11 @@ function pintarLateral() {
   $('#side-pls').innerHTML = E.playlists.map(p => `<a href="#playlist/${esc(p.id)}" class="${actual === 'playlist/' + p.id ? 'on' : ''}">${esc(p.nombre)}</a>`).join('') ||
     '<p class="small" style="padding:0 12px">Aún no tienes playlists.</p>';
   $('#side-foot').textContent = plural(E.canciones.length, 'canción', 'canciones') + (S.modo === 'celular' ? ' en este teléfono' : '');
-  const enCursoL = [...activos.values()].filter(l => l.estado !== 'terminado' || l.pasando && !/^Listo/.test(l.pasando));
+  const enCursoL = [...activos.values()].filter(l => !['terminado', 'descartado'].includes(l.estado) || l.estado === 'terminado' && l.pasando && !/^Listo/.test(l.pasando));
   if (enCursoL.length) {
     const g = enCursoL.map(progresoLote).reduce((a, b) => ({hechas: a.hechas + b.hechas, total: a.total + b.total, falta: (a.falta || 0) + (b.falta || 0), frac: 0}), {hechas: 0, total: 0, falta: 0});
     const l0 = enCursoL[0];
-    $('#status').innerHTML = `<a href="#${S.modo === 'laptop' ? 'descargar' : 'migrar'}" class="st-prog"><span>${l0.pasando && l0.estado === 'terminado' ? esc(l0.pasando) : `Descargando ${g.hechas}/${g.total}` + (g.falta ? ` · ~${tiempoLargo(g.falta)}` : '')}</span><i><b style="width:${g.total ? (g.hechas / g.total * 100).toFixed(1) : 0}%"></b></i></a>`;
+    $('#status').innerHTML = `<a href="#${S.modo === 'laptop' ? 'descargar' : 'migrar'}" class="st-prog"><span>${l0.pasando && l0.estado === 'terminado' ? esc(l0.pasando) : (enCursoL.every(l => l.estado === 'pausado') ? `En pausa ${g.hechas}/${g.total}` : `Descargando ${g.hechas}/${g.total}` + (g.falta ? ` · ~${tiempoLargo(g.falta)}` : ''))}</span><i><b style="width:${g.total ? (g.hechas / g.total * 100).toFixed(1) : 0}%"></b></i></a>`;
   } else $('#status').textContent = E.buscando ? 'Buscando género y portada de ' + plural(E.buscando, 'canción', 'canciones') + '…' : '';
 }
 
@@ -590,13 +624,13 @@ async function cambiarPortada(p) {
   const f = await elegirImagen(); if (!f) return;
   try { const b = await cuadrar(f); await S.ponerPortadaPlaylist(p, b); await cargar(); render(); toast('Portada lista'); } catch (e) { toast(e.message); }
 }
-async function elegirDestino(titulo) {
+async function elegirDestino(titulo, boton) {
   const ultima = localStorage.getItem('y-destino') || '';
   const f = document.createElement('div');
   f.innerHTML = '<div class="checks" style="flex-direction:column;align-items:stretch"><label><input type="radio" name="pl" value=""' + (ultima ? '' : ' checked') + '>Solo en mi biblioteca</label>' +
     E.playlists.map(p => `<label><input type="radio" name="pl" value="${esc(p.id)}"${p.id === ultima ? ' checked' : ''}>${esc(p.nombre)}</label>`).join('') +
     '</div><p class="small" style="margin:14px 0 6px">o en una playlist nueva:</p><input class="input" style="width:100%" name="nueva" placeholder="Nombre de la nueva playlist">';
-  const r = await dialogo(titulo || '¿En qué playlist la guardo?', f, [{t: 'Cancelar', v: () => null}, {t: 'Descargar', pri: true, v: b => ({playlist: b.querySelector('[name=pl]:checked')?.value || '', nueva: b.querySelector('[name=nueva]').value.trim()})}]);
+  const r = await dialogo(titulo || '¿En qué playlist la guardo?', f, [{t: 'Cancelar', v: () => null}, {t: boton || 'Descargar', pri: true, v: b => ({playlist: b.querySelector('[name=pl]:checked')?.value || '', nueva: b.querySelector('[name=nueva]').value.trim()})}]);
   if (r && !r.nueva) localStorage.setItem('y-destino', r.playlist);
   return r;
 }
@@ -764,12 +798,12 @@ function vBuscar(v) {
     if (!arr.length) { br.innerHTML = `<div class="empty"><strong>Sin resultados</strong>${esc((d.errores || []).join(' · ') || 'Prueba con otras palabras.')}</div>`; return; }
     br.innerHTML = arr.map((r, i) => {
       const k = pest + ':' + (r.url || (r.artistas || []).join(',') + '|' + r.titulo);
-      const tengo = pest === 'c' && E.canciones.find(c => claveCancion(c.artista, c.titulo) === claveCancion((r.artistas || [])[0], r.titulo));
+      const tengo = pest === 'c' ? yaTengo(r.titulo, r.artistas) : (() => { const x = r.titulo && r.titulo.includes(' - ') ? r.titulo.split(' - ') : null; return x ? yaTengo(x.slice(1).join(' - '), [x[0]]) : null; })();
       const img = r.portada || r.miniatura;
       const sub = pest === 'c' ? [(r.artistas || []).join(', '), r.album, r.anio].filter(Boolean).join(' · ') : [r.canal, r.duracion ? tiempo(r.duracion) : ''].filter(Boolean).join(' · ');
       return `<div class="res" data-i="${i}" data-k="${esc(k)}"><button class="cov ${pest === 'v' ? 'vid' : ''} playc" data-play aria-label="Escuchar ${esc(r.titulo)}" style="background:${grad(r.titulo)}">${img && /^https:\/\//.test(img) ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<b>♪</b>'}<i>${I.play}</i></button>` +
         `<div><strong>${esc(r.titulo)}</strong><span>${esc(sub)}${pest === 'c' && r.genero ? ' · ' + esc(r.genero) : ''}</span></div>` +
-        `<div class="act"><span class="est">${tengo ? '<span class="okc">Ya la tienes</span>' : ''}</span><button class="icon" data-play aria-label="Escuchar" title="Escuchar">${I.play}</button><button class="btn sm ${tengo ? '' : 'pri'}" data-dl>${I.down}<span>Descargar</span></button></div></div>`;
+        `<div class="act"><span class="est">${tengo ? `<span class="okc">${YA}</span>` : ''}</span><button class="icon" data-play aria-label="Escuchar" title="Escuchar">${I.play}</button><button class="btn sm ${tengo ? '' : 'pri'}" data-dl>${I.down}<span>Descargar</span></button></div></div>`;
     }).join('');
     br.querySelectorAll('.res').forEach(row => { const st = enCurso.get(row.dataset.k); if (st) estadoFila(row, st); });
     br.querySelectorAll('[data-play]').forEach(b => b.onclick = () => {
@@ -780,6 +814,9 @@ function vBuscar(v) {
     });
     br.querySelectorAll('[data-dl]').forEach(b => b.onclick = async () => {
       const row = b.closest('.res'); const r = arr[+row.dataset.i];
+      const x = pest === 'v' && r.titulo.includes(' - ') ? r.titulo.split(' - ') : null;
+      const tengo = pest === 'c' ? yaTengo(r.titulo, r.artistas) : x ? yaTengo(x.slice(1).join(' - '), [x[0]]) : null;
+      if (tengo) { yaDescargada(tengo); return; }
       const dest = await elegirDestino(); if (!dest) return;
       descargarUno(pest === 'c' ? {cancion: r} : {url: r.url}, row.dataset.k, row, dest);
     });
@@ -797,11 +834,24 @@ function estadoFila(row, st) {
   const e = row.querySelector('.est'), b = row.querySelector('[data-dl]');
   if (!e || !b) return;
   e.className = 'est' + (st.estado === 'error' ? ' err' : st.estado === 'listo' ? ' okc' : '');
-  e.textContent = st.estado === 'listo' ? (S.modo === 'laptop' ? 'En tu biblioteca' : 'En tu teléfono') : st.estado === 'error' ? st.error : st.texto;
+  e.textContent = st.estado === 'listo' ? (st.ya ? YA : S.modo === 'laptop' ? 'En tu biblioteca' : 'En tu teléfono') : st.estado === 'error' ? st.error : st.texto;
   b.disabled = st.estado !== 'error' && st.estado !== 'listo';
   if (st.estado === 'listo') { b.classList.remove('pri'); b.querySelector('span').textContent = 'Escuchar'; b.disabled = false; b.onclick = () => { const id = st.id; if (E.porId.has(id)) P.tocar([id], 0); }; }
 }
+/* la canción ya está: no se descarga otra vez; solo se ofrece ponerla en una playlist */
+async function yaDescargada(c) {
+  const dest = await elegirDestino(`${YA}: “${c.titulo}”. ¿La agrego a una playlist?`, 'Agregar');
+  if (!dest || (!dest.playlist && !dest.nueva)) return;
+  try {
+    let p = dest.nueva ? await S.guardarPlaylist({nombre: dest.nueva, canciones: [], generos: []}) : E.playlists.find(x => x.id === dest.playlist);
+    if (!p) return;
+    p.canciones = [...new Set([...(p.canciones || []), c.id])]; await S.guardarPlaylist(p);
+    await cargar(); toast('Agregada a “' + p.nombre + '”');
+  } catch (e) { toast(e.message); }
+}
 async function descargarWeb(c) {
+  const tengo = yaTengo(c.titulo, c.fuente?.cancion?.artistas || (c.fuente?.url ? [] : [c.artista]));
+  if (tengo) { yaDescargada(tengo); return; }
   const dest = await elegirDestino(); if (!dest) return;
   const k = 'w:' + c.id;
   const st = {estado: 'trabajando', texto: 'Preparando…'}; enCurso.set(k, st);
@@ -833,7 +883,7 @@ async function bajar(cuerpo, dest, st, aviso) {
           st.texto = 'Guardando en el teléfono…'; aviso();
           try { await traerAlCelular(it.id, dest); } catch (e) { Object.assign(st, {estado: 'error', error: e.message}); aviso(); return; }
         }
-        Object.assign(st, {estado: 'listo', id: it.id});
+        Object.assign(st, {estado: 'listo', id: it.id, ya: !!it.ya_estaba});
         await cargar();
       }
       aviso();
@@ -863,20 +913,47 @@ function tiempoLargo(s) { s = Math.max(0, Math.round(s)); const h = Math.floor(s
 function progresoLote(l) {
   const total = l.items.length, hechas = l.items.filter(i => i.estado === 'listo').length, fallas = l.items.filter(i => i.estado === 'error').length;
   const ahora = l.ahora || Date.now() / 1000, ini = l.inicio || l.creado || ahora;
-  const pasado = (l.fin || ahora) - ini, terminadas = hechas + fallas;
+  const pasado = (l.fin || l.pausado_en || ahora) - ini, terminadas = hechas + fallas;
   const parcial = l.items.reduce((s, i) => s + (i.estado !== 'listo' && i.estado !== 'error' ? (i.progreso || 0) : 0), 0);
   const ritmo = terminadas + parcial > 0.3 ? pasado / (terminadas + parcial) : 0;
-  const falta = l.estado === 'terminado' ? 0 : ritmo ? ritmo * Math.max(0, total - terminadas - parcial) : null;
-  return {total, hechas, fallas, pasado, falta, frac: total ? (terminadas + parcial) / total : 0};
+  const falta = ['terminado', 'descartado'].includes(l.estado) ? 0 : l.estado === 'pausado' || l.control ? null : ritmo ? ritmo * Math.max(0, total - terminadas - parcial) : null;
+  return {total, hechas, fallas, ya: l.items.filter(i => i.ya_estaba).length, pasado, falta, frac: total ? (terminadas + parcial) / total : 0};
 }
 function barraHTML(l, titulo) {
   const g = progresoLote(l);
   const nombre = titulo || ((l.listas || []).map(x => x.nombre).join(', ') || 'Descarga');
-  const texto = l.estado === 'terminado'
-    ? `Terminado: ${g.hechas} de ${plural(g.total, 'canción', 'canciones')} en ${tiempoLargo(g.pasado)}${g.fallas ? ` · ${g.fallas} con error` : ''}`
-    : `${g.hechas} de ${plural(g.total, 'canción', 'canciones')} · ${tiempoLargo(g.pasado)}` + (g.falta != null ? ` · faltan ~${tiempoLargo(g.falta)}` : ' · calculando…');
-  return `<div class="prog"><div class="prog-t"><b>${esc(nombre)}</b><span>${esc(texto)}</span></div><div class="bar-p big"><b style="width:${(g.frac * 100).toFixed(1)}%"></b></div>${l.pasando ? `<p class="small">${esc(l.pasando)}</p>` : ''}</div>`;
+  const texto = l.estado === 'descartado' || l.estado === 'descartando' || l.control === 'descartar'
+    ? (l.estado === 'descartado' ? 'Importación descartada: se borró lo que se había descargado en ella' : 'Descartando la importación…')
+    : l.estado === 'pausado' ? `En pausa: ${g.hechas} de ${plural(g.total, 'canción', 'canciones')} · ${tiempoLargo(g.pasado)}`
+    : l.control === 'pausa' ? 'Deteniendo la importación…'
+    : l.estado === 'terminado'
+    ? `Terminado: ${g.hechas} de ${plural(g.total, 'canción', 'canciones')} en ${tiempoLargo(g.pasado)}${g.ya ? ` · ${g.ya} ya se habían descargado` : ''}${g.fallas ? ` · ${g.fallas} con error` : ''}`
+    : `${g.hechas} de ${plural(g.total, 'canción', 'canciones')} · ${tiempoLargo(g.pasado)}` + (g.ya ? ` · ${g.ya} repetidas omitidas` : '') + (g.falta != null ? ` · faltan ~${tiempoLargo(g.falta)}` : ' · calculando…');
+  return `<div class="prog${l.estado === 'pausado' ? ' pausa' : ''}"><div class="prog-t"><b>${esc(nombre)}</b><span>${esc(texto)}</span></div><div class="bar-p big"><b style="width:${(g.frac * 100).toFixed(1)}%"></b></div>${l.pasando ? `<p class="small">${esc(l.pasando)}</p>` : ''}${controlesLote(l)}</div>`;
 }
+/* Detener / Reanudar / Descartar importación */
+function controlesLote(l) {
+  if (l.items.length < 2 && !(l.listas || []).length) return '';
+  if (['terminado', 'descartado', 'descartando'].includes(l.estado) || l.control === 'descartar') return '';
+  if (l.estado === 'pausado' || l.control === 'pausa')
+    return `<div class="ctl-lote"><button class="btn sm pri" data-lote="reanudar" data-id="${esc(l.id)}" ${l.estado === 'pausado' ? '' : 'disabled'}>${I.play} Reanudar importación</button><button class="btn sm peligro" data-lote="descartar" data-id="${esc(l.id)}">Descartar importación</button></div>`;
+  return `<div class="ctl-lote"><button class="btn sm" data-lote="detener" data-id="${esc(l.id)}">${I.pause} Detener importación</button></div>`;
+}
+async function controlarLote(id, accion) {
+  if (accion === 'descartar' && !confirm('¿Descartar esta importación? Se borran las canciones que se descargaron en ella y las playlists nuevas que creó. Las canciones que ya tenías no se tocan.')) return;
+  try {
+    const l = await Red.post('api/lote/' + id + '/' + accion, {});
+    const i = lotes.findIndex(y => y.id === id); if (i >= 0) lotes[i] = l;
+    if (activos.has(id)) activos.set(id, Object.assign(activos.get(id), l));
+    if (accion === 'reanudar') seguirLote(id, x => { const k = lotes.findIndex(y => y.id === x.id); if (k >= 0) lotes[k] = x; pintarLotes(); });
+    pintarLotes(); pintarLateral();
+    toast(accion === 'detener' ? 'Importación detenida' : accion === 'reanudar' ? 'Importación reanudada' : 'Descartando la importación…');
+  } catch (e) { toast(e.message); }
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-lote]'); if (!b) return;
+  e.preventDefault(); b.disabled = true; controlarLote(b.dataset.id, b.dataset.lote);
+});
 /* celular: al terminar una playlist en la laptop, se copia sola a este teléfono */
 async function pasarLoteAlCelular(l) {
   const ids = l.items.filter(i => i.estado === 'listo' && i.id).map(i => i.id);
@@ -904,6 +981,11 @@ function seguirLote(id, cb) {
       cb(l);
       const n = l.items.filter(i => i.estado === 'listo').length;
       if (n !== listos) { listos = n; await cargar(); if (!['buscar', 'descargar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) render(); }
+      if (l.estado === 'descartado') {
+        seguidos.delete(id); await cargar(); render();
+        setTimeout(() => { activos.delete(id); pintarLateral(); }, 8000);
+        return;
+      }
       if (l.estado === 'terminado') {
         seguidos.delete(id);
         if (S.modo === 'celular' && l.items.length > 1) await pasarLoteAlCelular(activos.get(id) || l);
@@ -912,7 +994,7 @@ function seguirLote(id, cb) {
         return;
       }
     } catch (e) {}
-    setTimeout(paso, 1000);
+    const a = activos.get(id); setTimeout(paso, a && a.estado === 'pausado' ? 3000 : 1000);
   };
   paso();
 }
@@ -941,7 +1023,7 @@ function vDescargar(v) {
   };
   pintarLotes(); activarConversor(v);
 }
-const estados = {'en cola': 'En espera', 'leyendo la playlist': 'Leyendo la playlist…', 'buscando la canción': 'Buscando la canción…', 'descargando': 'Descargando…', 'convirtiendo a MP3': 'Convirtiendo a MP3…', 'listo': 'En tu biblioteca', 'error': 'Error'};
+const estados = {'en cola': 'En espera', 'leyendo la playlist': 'Leyendo la playlist…', 'buscando la canción': 'Buscando la canción…', 'descargando': 'Descargando…', 'convirtiendo a MP3': 'Convirtiendo a MP3…', 'listo': 'En tu biblioteca', 'error': 'Error', 'descartada': 'Descartada'};
 function portadaLote(it) {
   if (it.id && E.porId.has(it.id)) return portadaHTML(E.porId.get(it.id), 'xs');
   const v = vidDe(it.url); const img = typeof it.portada === 'string' && /^https:/.test(it.portada) ? it.portada : v ? 'https://i.ytimg.com/vi/' + v + '/hqdefault.jpg' : '';
@@ -952,7 +1034,7 @@ function pintarLotes() {
   box.innerHTML = lotes.map(l => {
     const pls = (l.listas || []).filter(x => x.playlist).map(x => `<a class="btn sm" href="#playlist/${esc(x.playlist)}">Abrir “${esc(x.nombre)}”</a>`).join(' ');
     return `<div style="margin-top:18px">${barraHTML(activos.get(l.id) ? Object.assign({}, l, {pasando: activos.get(l.id).pasando}) : l)}<p style="margin:8px 0">${pls}</p><ul class="list">` +
-      l.items.slice(0, 300).map(it => `<li><div class="l1">${portadaLote(it)}<span class="tt">${esc(it.titulo || it.url)}</span><span class="small ${it.estado === 'error' ? 'err' : it.estado === 'listo' ? 'okc' : ''}">${esc(it.estado === 'error' ? it.error : estados[it.estado] || it.estado)}</span></div>` +
+      l.items.slice(0, 300).map(it => `<li><div class="l1">${portadaLote(it)}<span class="tt">${esc(it.titulo || it.url)}</span><span class="small ${it.estado === 'error' ? 'err' : it.ya_estaba ? 'ya' : it.estado === 'listo' ? 'okc' : ''}">${esc(it.estado === 'error' ? it.error : it.ya_estaba ? YA : estados[it.estado] || it.estado)}</span></div>` +
         (it.estado !== 'listo' && it.estado !== 'error' ? `<div class="bar-p"><b style="width:${(it.progreso * 100).toFixed(1)}%"></b></div>` : '') + '</li>').join('') + '</ul></div>';
   }).join('');
   llenarPortadas(box);
@@ -1456,6 +1538,9 @@ async function vigilar() {
   }
   if (!S) S = Local;
   document.body.dataset.modo = S.modo;
+  let repetidas = 0;
+  if (S === Local) { try { repetidas = (await Local.limpiarDuplicados()).length; } catch (e) {} }
+  else repetidas = (E.info && E.info.duplicados || []).length;
   try { await cargar(); } catch (e) { $('#view').innerHTML = '<div class="empty"><strong>No pude abrir tu biblioteca</strong>' + esc(e.message) + '</div>'; return; }
   if (S.modo === 'celular' && localStorage.getItem('y-codigo')) {
     Red.estado = 'buscando';
@@ -1464,9 +1549,10 @@ async function vigilar() {
   await render();
   P.restaurar();
   vigilar();
+  if (repetidas) toast(repetidas === 1 ? 'Eliminé 1 copia repetida de una canción' : `Eliminé ${repetidas} copias repetidas de canciones`);
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 })();
-window.__yureval = {P, E, C, Red};  // para diagnóstico desde la consola
+window.__yureval = {P, E, C, Red, Local};  // para diagnóstico desde la consola
 }
