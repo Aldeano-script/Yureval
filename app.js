@@ -16,6 +16,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const plural = (n, a, b) => n + ' ' + (n === 1 ? a : b);
 
 const I = {
+  video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="15" height="14" rx="2.5"/><path d="m17 10 5-3v10l-5-3"/></svg>',
+  dj: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="2" y="14" width="5" height="7" rx="2"/><rect x="17" y="14" width="5" height="7" rx="2"/></svg>',
   home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 11 12 3l9 8v10h-6v-6H9v6H3z"/></svg>',
   search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   lib: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 3v18M9 3v18M14 4l6 16"/></svg>',
@@ -213,7 +215,7 @@ const Local = {
   async agregar(meta, audio, portada) {
     const id = meta.id || ('c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
     const c = {id, titulo: meta.titulo || 'Sin título', artista: meta.artista || '', album: meta.album || '', genero: meta.genero || SIN,
-      duracion: meta.duracion || 0, agregada: meta.agregada || Date.now(), portada: !!portada};
+      duracion: meta.duracion || 0, agregada: meta.agregada || Date.now(), portada: !!portada, video: meta.video || ''};
     await this.tx('audio', 'readwrite', s => s.put(audio, id));
     if (portada) await this.tx('portadas', 'readwrite', s => s.put(portada, id));
     await this.tx('canciones', 'readwrite', s => s.put(c, id));
@@ -529,7 +531,7 @@ function mosaico(ids, nombre, clase = '') {
 
 /* ---------------- navegación ---------------- */
 function rutas() {
-  const r = [['inicio', 'Inicio', I.home], ['buscar', 'Buscar', I.search]];
+  const r = [['inicio', 'Inicio', I.home], ['buscar', 'Buscar', I.search], ['videos', 'Videos', I.video]];
   r.push(['biblioteca', 'Tu biblioteca', I.lib], ['generos', 'Géneros', I.genre], ['playlists', 'Playlists', I.list]);
   r.push(S.modo === 'laptop' ? ['descargar', 'Descargar', I.down] : ['importar', 'Agregar música', I.down]);
   r.push(['migrar', S.modo === 'laptop' ? 'Migrar música' : 'Importar playlists', I.migr]);
@@ -540,7 +542,7 @@ function pintarNav() {
   const actual = (location.hash.slice(1) || 'inicio').split('/')[0];
   const base = actual === 'genero' ? 'generos' : actual === 'playlist' ? 'playlists' : actual;
   $('#nav').innerHTML = rutas().map(([k, t, ic]) => `<a href="#${k}" class="${k === base ? 'on' : ''}">${ic}<span>${t}</span></a>`).join('');
-  const mov = rutas().filter(r => !['celular', 'generos', 'migrar'].includes(r[0])).slice(0, 5);
+  const mov = rutas().filter(r => !['celular', 'generos', 'migrar', 'videos'].includes(r[0])).slice(0, 5);
   $('#mnav').innerHTML = mov.map(([k, t, ic]) => `<a href="#${k}" class="${k === base ? 'on' : ''}">${ic}<span>${t.replace('Tu biblioteca', 'Biblioteca').replace('Agregar música', 'Agregar')}</span></a>`).join('');
 }
 function pintarLateral() {
@@ -571,7 +573,7 @@ async function render() {
   const arg = decodeURIComponent(resto.join('/'));
   const vista = $('#view');
   const fn = {inicio: vInicio, buscar: vBuscar, biblioteca: vBiblioteca, generos: vGeneros, genero: vGenero, playlists: vPlaylists,
-    playlist: vPlaylist, descargar: vDescargar, importar: vImportar, celular: vCelular, migrar: vMigrar}[v] || vInicio;
+    playlist: vPlaylist, descargar: vDescargar, importar: vImportar, celular: vCelular, migrar: vMigrar, videos: vVideos}[v] || vInicio;
   await fn(vista, arg);
   llenarPortadas(vista);
   marcarSonando();
@@ -710,6 +712,7 @@ function vInicio(v) {
     (rec.length ? '<h2>Agregadas recientemente</h2><div class="grid">' + rec.map(c => `<a class="card" href="#" data-play="${esc(c.id)}">${portadaHTML(c)}<div><strong>${esc(c.titulo)}</strong><span>${esc(c.artista || 'Artista desconocido')}</span></div><span class="play-big hover-play" aria-hidden="true">${I.play}</span></a>`).join('') + '</div>' : '') +
     (gens.length ? '<h2>Tus géneros</h2><div class="tiles">' + gens.map(([g, n]) => tile(g, n)).join('') + '</div>' : '');
   v.querySelectorAll('[data-play]').forEach(a => a.onclick = e => { e.preventDefault(); P.tocar(E.canciones.map(c => c.id), E.canciones.findIndex(c => c.id === a.dataset.play)); });
+  v.querySelector('h1').insertAdjacentHTML('afterend', tarjetaDJ()); activarDJ(v);
   v.insertAdjacentHTML('afterbegin', guiaInstalar()); activarGuia(v);
 }
 const tile = (g, n) => `<a class="tile" href="#genero/${encodeURIComponent(g)}" style="background:${grad(g)}">${esc(g)}<small>${n} ${n === 1 ? 'canción' : 'canciones'}</small></a>`;
@@ -831,7 +834,7 @@ function vBuscar(v) {
     return;
   }
   const lugar = S.modo === 'laptop' ? 'Queda en tu biblioteca' : 'Se guarda en este teléfono';
-  v.innerHTML = `<h1>Buscar</h1><p class="lead">Escucha cualquier canción al momento con ▶ o descárgala. ${lugar} con su portada y su género.</p>` +
+  v.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><h1>Buscar</h1><a class="btn sm" href="#videos">${I.video}<span>Videos</span></a></div><p class="lead">Escucha cualquier canción al momento con ▶ o descárgala. ${lugar} con su portada y su género.</p>` +
     '<form id="fb" class="row-actions" style="flex-wrap:nowrap"><input class="input" id="bq" type="search" style="flex:1;border-radius:999px;padding:0 18px" placeholder="¿Qué quieres escuchar?" autocomplete="off"><button class="btn pri" type="submit">Buscar</button></form>' +
     '<div class="tabs-s" id="bt" hidden><button type="button" data-t="c" class="on">Canciones</button><button type="button" data-t="v">Videos de YouTube</button></div><div id="br"></div>' +
     (S.modo === 'celular' ? '<p class="small" style="margin-top:18px">Conectado con tu laptop. <button class="btn sm" id="desc">Desconectar</button></p>' : '');
@@ -841,14 +844,15 @@ function vBuscar(v) {
   const pintar = () => {
     const d = ultimaBusqueda.d; if (!d) return;
     bt.hidden = false; bt.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.t === pest));
-    const arr = pest === 'c' ? d.canciones : d.videos;
+    const arr = pest === 'c' ? d.canciones.concat(ultimaBusqueda.rel || []) : d.videos;
+    const nPrin = pest === 'c' ? d.canciones.length : arr.length;
     if (!arr.length) { br.innerHTML = `<div class="empty"><strong>Sin resultados</strong>${esc((d.errores || []).join(' · ') || 'Prueba con otras palabras.')}</div>`; return; }
     br.innerHTML = arr.map((r, i) => {
       const k = pest + ':' + (r.url || (r.artistas || []).join(',') + '|' + r.titulo);
       const tengo = pest === 'c' ? yaTengo(r.titulo, r.artistas) : (() => { const x = r.titulo && r.titulo.includes(' - ') ? r.titulo.split(' - ') : null; return x ? yaTengo(x.slice(1).join(' - '), [x[0]]) : null; })();
       const img = r.portada || r.miniatura;
       const sub = pest === 'c' ? [(r.artistas || []).join(', '), r.album, r.anio].filter(Boolean).join(' · ') : [r.canal, r.duracion ? tiempo(r.duracion) : ''].filter(Boolean).join(' · ');
-      return `<div class="res" data-i="${i}" data-k="${esc(k)}"><button class="cov ${pest === 'v' ? 'vid' : ''} playc" data-play aria-label="Escuchar ${esc(r.titulo)}" style="background:${grad(r.titulo)}">${img && /^https:\/\//.test(img) ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<b>♪</b>'}<i>${I.play}</i></button>` +
+      return (i === nPrin && i > 0 ? `<h2 class="rel-h">Relacionadas con “${esc(ultimaBusqueda.q)}”</h2>` : '') + `<div class="res" data-i="${i}" data-k="${esc(k)}"><button class="cov ${pest === 'v' ? 'vid' : ''} playc" data-play aria-label="Escuchar ${esc(r.titulo)}" style="background:${grad(r.titulo)}">${img && /^https:\/\//.test(img) ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : '<b>♪</b>'}<i>${I.play}</i></button>` +
         `<div><strong>${esc(r.titulo)}</strong><span>${esc(sub)}${pest === 'c' && r.genero ? ' · ' + esc(r.genero) : ''}</span></div>` +
         `<div class="act"><span class="est">${tengo ? `<span class="okc">${YA}</span>` : ''}</span><button class="icon" data-play aria-label="Escuchar" title="Escuchar">${I.play}</button><button class="btn sm ${tengo ? '' : 'pri'}" data-dl>${I.down}<span>Descargar</span></button></div></div>`;
     }).join('');
@@ -872,12 +876,23 @@ function vBuscar(v) {
   v.querySelector('#fb').onsubmit = async e => {
     e.preventDefault(); const t = q.value.trim(); if (!t) return;
     br.innerHTML = '<p class="small">Buscando…</p>';
-    try { ultimaBusqueda = {q: t, d: await Red.pedir('api/buscar?q=' + encodeURIComponent(t))}; pest = ultimaBusqueda.d.canciones.length ? 'c' : 'v'; pintar(); }
+    try {
+      const busq = ultimaBusqueda = {q: t, d: await Red.pedir('api/buscar?q=' + encodeURIComponent(t))}; pest = busq.d.canciones.length ? 'c' : 'v'; pintar();
+      // canciones relacionadas con la búsqueda: la radio del primer resultado
+      const top = busq.d.canciones[0];
+      if (top) Red.post('api/relacionadas', {cancion: top, excluir: busq.d.canciones.map(x => clave((x.artistas || [])[0] || '') + '|' + clave(x.titulo))}).then(r => {
+        if (ultimaBusqueda !== busq) return;
+        const ya = new Set(busq.d.canciones.map(x => clave(x.titulo) + '|' + clave((x.artistas || [])[0] || '')));
+        busq.rel = (r.canciones || []).filter(x => x.titulo && !x.url && !ya.has(clave(x.titulo) + '|' + clave((x.artistas || [])[0] || ''))).slice(0, 12);
+        if (busq.rel.length && document.contains(br)) pintar();
+      }).catch(() => {});
+    }
     catch (x) { br.innerHTML = `<div class="empty"><strong>No pude buscar</strong>${esc(x.message)}</div>`; }
   };
   q.value = ultimaBusqueda.q; if (ultimaBusqueda.d) pintar(); else q.focus();
 }
 function estadoFila(row, st) {
+  if (!row) return;
   const e = row.querySelector('.est'), b = row.querySelector('[data-dl]');
   if (!e || !b) return;
   e.className = 'est' + (st.estado === 'error' ? ' err' : st.estado === 'listo' ? ' okc' : '');
@@ -945,7 +960,7 @@ async function traerAlCelular(id, dest) {
     const audio = new Blob([await r.arrayBuffer()], {type: 'audio/mpeg'});
     let portada = null;
     if (meta.portada) { try { const pr = await fetch(Red.url('api/portada/' + id)); if (pr.ok) portada = await pr.blob(); } catch (e) {} }
-    await Local.agregar({id, titulo: meta.titulo, artista: meta.artista, album: meta.album, genero: meta.genero, duracion: meta.duracion}, audio, portada);
+    await Local.agregar({id, titulo: meta.titulo, artista: meta.artista, album: meta.album, genero: meta.genero, duracion: meta.duracion, video: meta.video}, audio, portada);
   }
   if (dest && (dest.playlist || dest.nueva)) {
     let p = dest.nueva ? (E.playlists.find(x => x.nombre === dest.nueva && x.__nueva) || null) : E.playlists.find(x => x.id === dest.playlist);
@@ -1334,7 +1349,7 @@ const P = {
   actual() { return C(this.cola[this.orden[this.pos]]); },
   tocar(ids, i = 0, aleatorio = false, radio = false) {
     ids = ids.filter(id => C(id)); if (!ids.length) return;
-    this.cola = ids.slice(); this.aleatorio = !!aleatorio; this.radio = !!radio;
+    this.cola = ids.slice(); this.aleatorio = !!aleatorio; this.radio = !!radio; this.dj = false;
     this.orden = ids.map((_, k) => k);
     if (this.aleatorio) mezclar(this.orden);
     this.pos = this.aleatorio ? 0 : Math.max(0, Math.min(i, ids.length - 1));
@@ -1358,10 +1373,12 @@ const P = {
     if (play) A.play().catch(() => {});
     if (c.web) $('#np-a').textContent = '● En línea · ' + (c.artista || '');
     this.guardar();
+    if (this.dj) { DJ.anunciar(c); this.rellenar(); }
     if (c.web) { this.rellenar(); this.prepararSiguiente(); }
   },
   /* radio: al acercarse al final, agrega canciones parecidas (mismo artista o mismo estilo) */
   async rellenar() {
+    if (this.dj) { if (this.pos >= this.orden.length - 4) await DJ.mas(); return; }
     if (!this.radio || this.llenando || this.pos < this.orden.length - 3) return;
     const c = this.actual(); if (!c) return;
     this.llenando = true;
@@ -1384,20 +1401,22 @@ const P = {
   },
   siguiente(auto) {
     if (!this.cola.length) return;
+    if (!auto && this.actual() && (P.video ? V.currentTime : A.currentTime) < 20) Hist.agregar(this.actual(), true);  // la saltaste: a DJ Nutri le sirve saberlo
     if (auto && this.repetir === 'una') { A.currentTime = 0; A.play().catch(() => {}); return; }
     if (this.pos + 1 < this.orden.length) this.pos++;
-    else if (this.radio) { this.rellenar().then(() => { if (this.pos + 1 < this.orden.length) { this.pos++; this.cargar(true); } }); return; }
+    else if (this.radio || this.dj) { this.rellenar().then(() => { if (this.pos + 1 < this.orden.length) { this.pos++; this.cargar(true); } }); return; }
     else if (this.repetir === 'todas' || !auto) { this.pos = 0; if (this.aleatorio) mezclar(this.orden); }
     else { A.pause(); A.currentTime = 0; return; }
     this.cargar(true);
   },
   anterior() {
+    if (P.video && V.src && (V.currentTime > 3 || this.pos <= 0)) { V.currentTime = 0; return; }
     if (A.currentTime > 3 || this.pos <= 0) { A.currentTime = 0; return; }
     this.pos--; this.cargar(true);
   },
   despues(id) { if (!this.cola.length) return this.tocar([id]); this.cola.push(id); this.orden.splice(this.pos + 1, 0, this.cola.length - 1); },
   alFinal(id) { if (!this.cola.length) return this.tocar([id]); this.cola.push(id); this.orden.push(this.cola.length - 1); },
-  alternar() { if (!A.src && this.actual()) { this.cargar(true); return; } if (!A.src) { const ids = E.canciones.map(c => c.id); if (ids.length) this.tocar(ids, 0); return; } A.paused ? A.play().catch(() => {}) : A.pause(); },
+  alternar() { if (P.video && V.src) { V.paused ? V.play().catch(() => {}) : V.pause(); return; } if (!A.src && this.actual()) { this.cargar(true); return; } if (!A.src) { const ids = E.canciones.map(c => c.id); if (ids.length) this.tocar(ids, 0); return; } A.paused ? A.play().catch(() => {}) : A.pause(); },
   cambiarAleatorio() {
     this.aleatorio = !this.aleatorio;
     const real = this.orden[this.pos];
@@ -1410,8 +1429,9 @@ const P = {
     $('#b-shuf').innerHTML = I.shuf + (this.aleatorio ? '<i class="dot"></i>' : ''); $('#b-shuf').classList.toggle('on', this.aleatorio);
     $('#b-rep').innerHTML = (this.repetir === 'una' ? I.rep1 : I.rep) + (this.repetir !== 'no' ? '<i class="dot"></i>' : ''); $('#b-rep').classList.toggle('on', this.repetir !== 'no');
     $('#b-rep').title = {no: 'Repetir', todas: 'Repitiendo todo', una: 'Repitiendo esta canción'}[this.repetir];
-    const pl = A.paused ? I.play : I.pause;
-    $('#b-play').innerHTML = pl; $('#b-play').setAttribute('aria-label', A.paused ? 'Reproducir' : 'Pausar');
+    const pausado = P.video && V.src ? V.paused : A.paused;
+    const pl = pausado ? I.play : I.pause;
+    $('#b-play').innerHTML = pl; $('#b-play').setAttribute('aria-label', pausado ? 'Reproducir' : 'Pausar');
     document.querySelectorAll('[data-full-pp]').forEach(b => { b.innerHTML = pl; });
     document.querySelectorAll('[data-full-shuf]').forEach(b => b.classList.toggle('on', this.aleatorio));
     document.querySelectorAll('[data-full-rep]').forEach(b => { b.classList.toggle('on', this.repetir !== 'no'); b.innerHTML = this.repetir === 'una' ? I.rep1 : I.rep; });
@@ -1434,14 +1454,14 @@ const P = {
   guardar() {
     try {
       const web = this.cola.slice(0, 2000).filter(id => E.web.has(id)).map(id => E.web.get(id));
-      localStorage.setItem('y-player', JSON.stringify({cola: this.cola.slice(0, 2000), orden: this.orden.slice(0, 2000), pos: this.pos, aleatorio: this.aleatorio, repetir: this.repetir, radio: this.radio, web, t: A.currentTime || 0}));
+      localStorage.setItem('y-player', JSON.stringify({cola: this.cola.slice(0, 2000), orden: this.orden.slice(0, 2000), pos: this.pos, aleatorio: this.aleatorio, repetir: this.repetir, radio: this.radio, dj: !!this.dj, web, t: A.currentTime || 0}));
     } catch (e) {}
   },
   async restaurar() {
     try {
       const d = JSON.parse(localStorage.getItem('y-player') || 'null'); if (!d || !d.cola?.length) return;
       for (const w of d.web || []) if (w && w.id) E.web.set(w.id, w);
-      this.cola = d.cola; this.orden = d.orden; this.pos = d.pos; this.aleatorio = !!d.aleatorio; this.repetir = d.repetir || 'no'; this.radio = !!d.radio;
+      this.cola = d.cola; this.orden = d.orden; this.pos = d.pos; this.aleatorio = !!d.aleatorio; this.repetir = d.repetir || 'no'; this.radio = !!d.radio; this.dj = !!d.dj;
       if (!this.actual()) { this.cola = []; this.orden = []; this.pos = -1; return; }
       if (this.actual().web) { this.pintarInfo(); this.pintarBotones(); return; }   // en línea: se carga al tocar ▶
       const u = await S.audio(this.actual()); if (!u) return;
@@ -1456,7 +1476,7 @@ function marcarSonando() {
   document.querySelectorAll('.song').forEach(r => r.classList.toggle('now', !!c && r.dataset.id === c.id));
 }
 A.addEventListener('ended', () => P.siguiente(true));
-A.addEventListener('play', () => P.pintarBotones());
+A.addEventListener('play', () => { if (P.video && V.src && !V.ended) A.pause(); P.pintarBotones(); });
 A.addEventListener('pause', () => { P.pintarBotones(); P.guardar(); });
 let fallos = 0, reintentado = null;
 A.addEventListener('playing', () => { fallos = 0; });
@@ -1523,13 +1543,17 @@ function pintarFull() {
   const f = $('.full'); const c = P.actual(); if (!f || !c) return;
   f.style.setProperty('--fc', `hsl(${hue(c.album || c.artista || c.titulo)} 45% 30%)`);
   const sig = P.orden.slice(P.pos + 1, P.pos + 21).map(k => P.cola[k]).filter(id => C(id));
-  f.innerHTML = `<div class="bar"><button class="icon" data-x aria-label="Cerrar">${I.chev}</button><span class="small">Sonando ahora</span><button class="icon" data-m aria-label="Opciones">${I.more}</button></div>` +
-    portadaHTML(c) + `<div class="info"><div><strong>${esc(c.titulo)}</strong><span>${esc(c.artista || 'Artista desconocido')}</span></div><span class="chip" style="background:${color(c.genero)}">${esc(c.genero)}</span></div>` +
+  f.classList.toggle('vmode', !!P.video);
+  f.innerHTML = `<div class="bar"><button class="icon" data-x aria-label="Cerrar">${I.chev}</button><span class="small">${P.dj ? '🦦 DJ Nutri' : 'Sonando ahora'}</span><button class="icon" data-m aria-label="Opciones">${I.more}</button></div>` +
+    (P.video ? '<div class="vbox"></div>' : portadaHTML(c)) +
+    `<div class="vsw"><button class="btn sm ${P.video ? 'pri' : ''}" data-vsw>${I.video}<span>${P.video ? 'Ver portada' : 'Ver video'}</span></button></div>` + `<div class="info"><div><strong>${esc(c.titulo)}</strong><span>${esc(c.artista || 'Artista desconocido')}</span></div><span class="chip" style="background:${color(c.genero)}">${esc(c.genero)}</span></div>` +
     `<div class="seek"><span data-full-cur>0:00</span><input type="range" min="0" max="1000" value="0" data-full-seek aria-label="Posición"><span data-full-dur>0:00</span></div>` +
     (c.web ? `<div class="row-actions" style="justify-content:center;margin:0 0 6px"><button class="btn pri" data-dlw>${I.down}<span>Descargar</span></button><span class="small">Escuchando en línea${P.radio ? ' · siguen canciones parecidas' : ''}</span></div>` : '') +
     `<div class="btns"><button class="icon" data-full-shuf aria-label="Aleatorio">${I.shuf}</button><button class="icon" data-p aria-label="Anterior">${I.prev}</button><button class="pp" data-full-pp aria-label="Reproducir o pausar"></button><button class="icon" data-n aria-label="Siguiente">${I.next}</button><button class="icon" data-full-rep aria-label="Repetir"></button></div>` +
     (sig.length ? '<div class="queue"><h3>A continuación</h3>' + listaHTML(sig) + '</div>' : '');
-  f.querySelector('[data-x]').onclick = () => f.remove();
+  f.querySelector('[data-x]').onclick = () => { if (P.video) modoVideo(false); f.remove(); };
+  f.querySelector('[data-vsw]').onclick = () => modoVideo(!P.video);
+  if (P.video) { f.querySelector('.vbox').append(V); if (V.dataset.cid !== c.id) cargarVideo(c); }
   const dw = f.querySelector('[data-dlw]'); if (dw) dw.onclick = () => descargarWeb(c);
   f.querySelector('[data-m]').onclick = e => { e.stopPropagation(); menuCancion(e.currentTarget, c.id); };
   f.querySelector('[data-p]').onclick = () => P.anterior();
@@ -1568,6 +1592,267 @@ async function vigilar() {
     } catch (e) {}
   }
   vigilando = false;
+}
+
+/* ---------------- video de la canción (opcional, en la pantalla "Sonando ahora") ---------------- */
+const V = document.createElement('video');
+V.setAttribute('playsinline', ''); V.controls = true; V.preload = 'auto'; V.className = 'vid-p';
+V.addEventListener('ended', () => { if (P.video) P.siguiente(true); });
+V.addEventListener('play', () => { if (!A.paused) A.pause(); P.pintarBotones(); });
+V.addEventListener('pause', () => P.pintarBotones());
+V.addEventListener('error', () => { if (P.video && V.getAttribute('src')) { toast('No pude cargar el video de esta canción. Sigue el audio.'); modoVideo(false); } });
+async function vidDeCancion(c) {
+  if (c.vid) return c.vid;
+  if (c.video) return c.video;
+  const sem = c.web ? c.fuente : {cancion: {titulo: c.titulo, artistas: c.artista ? [c.artista.split(',')[0].trim()] : [], album: c.album || '', duracion: Math.round(c.duracion || 0)}};
+  const vid = (await Red.post('api/escuchar', sem)).vid;
+  if (c.web) c.vid = vid; else c.video = vid;
+  return vid;
+}
+async function cargarVideo(c) {
+  V.dataset.cid = c.id;
+  const turno = P.turno;
+  try {
+    const vid = await vidDeCancion(c);
+    if (turno !== P.turno || !P.video) return;
+    const t = A.currentTime || 0; A.pause();
+    V.src = Red.url('api/video/' + vid);
+    V.addEventListener('loadedmetadata', () => { try { if (t > 1) V.currentTime = t; } catch (e) {} }, {once: true});
+    V.play().catch(() => {});
+  } catch (e) { toast(e.message || 'No encontré el video'); modoVideo(false); }
+}
+function modoVideo(si) {
+  if (si && !Red.listo()) { toast(S.modo === 'celular' ? 'Para ver videos conecta tu laptop (en Buscar).' : 'Yureval no está conectado.'); return; }
+  if (si === !!P.video) return;
+  P.video = si;
+  if (!si) {
+    const mismo = V.dataset.cid === P.actual()?.id, t = V.currentTime || 0, sonaba = V.getAttribute('src') && !V.paused;
+    V.pause(); V.removeAttribute('src'); V.load(); delete V.dataset.cid; V.remove();
+    if (mismo && t > 1) try { A.currentTime = t; } catch (e) {}
+    if (sonaba) A.play().catch(() => {});
+  }
+  if ($('.full')) pintarFull();
+  P.pintarBotones();
+}
+
+/* ---------------- historial de lo que escuchas (para DJ Nutri) ---------------- */
+const Hist = {
+  leer() { try { return JSON.parse(localStorage.getItem('y-hist') || '[]'); } catch (e) { return []; } },
+  agregar(c, salto) {
+    if (!c) return;
+    const h = this.leer();
+    h.push({k: claveCancion(c.artista, c.titulo), id: c.web ? null : c.id, titulo: c.titulo, artista: c.artista || '', genero: c.genero || '', s: salto ? 1 : 0, t: Date.now()});
+    try { localStorage.setItem('y-hist', JSON.stringify(h.slice(-500))); } catch (e) {}
+  },
+};
+let contada = -1;
+function revisarEscucha(t) { if (t > 30 && contada !== P.turno && P.actual()) { contada = P.turno; Hist.agregar(P.actual()); } }
+A.addEventListener('timeupdate', () => revisarEscucha(A.currentTime));
+V.addEventListener('timeupdate', () => revisarEscucha(V.currentTime));
+
+/* ---------------- DJ Nutri: tu DJ personal ---------------- */
+const azar = a => a[Math.floor(Math.random() * a.length)];
+const DJ = {
+  voz: localStorage.getItem('y-dj-voz') !== 'no',
+  cuenta: 0,
+  gustos() {
+    const h = Hist.leer(), ahora = Date.now(), art = new Map(), gen = new Map(), nombres = new Map();
+    for (const x of h) {
+      const w = Math.exp(-(ahora - x.t) / (10 * 864e5)) * (x.s ? -0.7 : 1);
+      const a = (x.artista || '').split(',')[0].trim(); const ka = clave(a);
+      if (ka) { art.set(ka, (art.get(ka) || 0) + w); nombres.set(ka, a); }
+      if (x.genero && x.genero !== SIN && x.genero !== 'En línea') gen.set(x.genero, (gen.get(x.genero) || 0) + w);
+    }
+    const top = m => [...m].filter(([, w]) => w > 0.15).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+    let artistas = top(art).map(k => nombres.get(k)), generos = top(gen);
+    const aprendiendo = artistas.length < 2;
+    if (aprendiendo) {  // todavía sin historial: lo más reciente y lo que más tienes
+      const cuenta = new Map();
+      for (const c of E.canciones.slice(0, 200)) { const a = (c.artista || '').split(',')[0].trim(); if (a) cuenta.set(a, (cuenta.get(a) || 0) + 1); }
+      artistas = [...new Set([...artistas, ...[...cuenta].sort((a, b) => b[1] - a[1]).map(([a]) => a)])];
+    }
+    return {artistas: artistas.slice(0, 8), generos: generos.slice(0, 4), escuchadas: h.filter(x => !x.s).length, aprendiendo};
+  },
+  recientes() { const lim = Date.now() - 4 * 3600e3; return new Set(Hist.leer().filter(x => x.t > lim).map(x => x.k)); },
+  deBiblioteca(g, n, excluir) {
+    const ka = new Map(g.artistas.map((a, i) => [clave(a), g.artistas.length - i]));
+    const kg = new Map(g.generos.map((x, i) => [x, g.generos.length - i]));
+    const saltos = new Map(); for (const x of Hist.leer()) if (x.s) saltos.set(x.k, (saltos.get(x.k) || 0) + 1);
+    const cand = E.canciones.map(c => {
+      const k = claveCancion(c.artista, c.titulo);
+      const w = (ka.get(clave((c.artista || '').split(',')[0].trim())) || 0) * 2 + (kg.get(c.genero) || 0) - (saltos.get(k) || 0) * 2;
+      return [c, k, w + Math.random() * 2.5];
+    }).filter(([, k, w]) => w > 1.2 && !excluir.has(k)).sort((a, b) => b[2] - a[2]);
+    const out = [], porArt = new Map();
+    for (const [c, k] of cand) {
+      const a = clave((c.artista || '').split(',')[0]);
+      if ((porArt.get(a) || 0) >= Math.max(2, Math.ceil(n / 6))) continue;
+      porArt.set(a, (porArt.get(a) || 0) + 1); out.push(c.id); excluir.add(k);
+      if (out.length >= n) break;
+    }
+    return mezclar(out);
+  },
+  async enLinea(g, excluir, n) {
+    if (!Red.listo() || !g.artistas.length) return [];
+    const semillas = mezclar(g.artistas.slice(0, 4)).slice(0, 2), res = [];
+    await Promise.all(semillas.map(async a => {
+      try {
+        const d = await Red.post('api/relacionadas', {cancion: {titulo: a, artistas: [a]}, excluir: [...excluir].slice(0, 400)});
+        for (const r of d.canciones || []) {
+          const w = cancionWeb(r); const k = claveCancion(w.artista, w.titulo);
+          if (!excluir.has(k)) { excluir.add(k); res.push(w.id); }
+        }
+      } catch (e) {}
+    }));
+    return mezclar(res).slice(0, n);
+  },
+  async lista(n) {
+    const g = this.gustos(), excl = this.recientes();
+    for (const id of P.cola) { const c = C(id); if (c) excl.add(claveCancion(c.artista, c.titulo)); }
+    const lib = this.deBiblioteca(g, n, excl);
+    const web = await this.enLinea(g, excl, Math.ceil(n / 2));
+    const out = [];
+    while ((lib.length || web.length) && out.length < n) {   // dos tuyas y una nueva para descubrir
+      for (let k = 0; k < 2 && lib.length; k++) out.push(lib.shift());
+      if (web.length) out.push(web.shift());
+    }
+    return {ids: out, g};
+  },
+  async iniciar() {
+    if (this.armando) return; this.armando = true;
+    toast('🦦 DJ Nutri está armando tu sesión…');
+    try {
+      const {ids, g} = await this.lista(24);
+      if (!ids.length) { toast(S.modo === 'celular' ? 'DJ Nutri necesita canciones: agrega algunas o conecta tu laptop.' : 'DJ Nutri necesita canciones en tu biblioteca.'); return; }
+      P.tocar(ids, 0, false, false); P.dj = true; this.cuenta = 0; P.guardar();
+      if ($('.full')) pintarFull();
+      this.hablar(this.intro(g, C(ids[0])));
+    } finally { this.armando = false; }
+  },
+  async mas() {
+    if (this.llenando) return; this.llenando = true;
+    try {
+      const {ids} = await this.lista(15);
+      for (const id of ids) if (!P.cola.includes(id)) { P.cola.push(id); P.orden.push(P.cola.length - 1); }
+      P.guardar(); if ($('.full')) pintarFull();
+    } catch (e) {} finally { this.llenando = false; }
+  },
+  quien(c) { return (c?.artista || 'un artista').split(',')[0].trim(); },
+  intro(g, c) {
+    const a = g.artistas.slice(0, 2);
+    if (g.aprendiendo) return azar([
+      `¡Hola! Soy DJ Nutri. Todavía estoy aprendiendo tus gustos, así que empiezo con lo que más tienes. Arrancamos con ${c.titulo}, de ${this.quien(c)}.`,
+      `¡Qué onda! Soy DJ Nutri. Entre más escuches, mejor te conozco. Por ahora, va ${c.titulo}, de ${this.quien(c)}.`]);
+    return azar([
+      `¡Hola! Soy DJ Nutri. Últimamente andas escuchando a ${a.join(' y a ')}, así que te armé algo parecido. Empezamos con ${c.titulo}, de ${this.quien(c)}.`,
+      `¡Qué onda! Aquí DJ Nutri. Hoy toca ${a[0]} y cosas que suenan parecido. Va ${c.titulo}.`,
+      `Bienvenido de vuelta. Soy DJ Nutri y te tengo una mezcla con ${a.join(', ')} y alguna sorpresa. Arrancamos.`]);
+  },
+  anunciar(c) {
+    this.cuenta++;
+    if (this.cuenta < 2) return;
+    const nueva = c.web;
+    if (!(nueva && Math.random() < 0.6) && this.cuenta % 4 !== 1) return;
+    this.hablar(nueva ? azar([
+      `Esta es nueva para ti: ${c.titulo}, de ${this.quien(c)}. Si te gusta, descárgala.`,
+      `Te va a gustar: ${this.quien(c)} con ${c.titulo}.`,
+      `Algo para descubrir: ${c.titulo}.`])
+      : azar([
+      `Regresamos con una tuya: ${c.titulo}, de ${this.quien(c)}.`,
+      `Sigue ${this.quien(c)} con ${c.titulo}.`,
+      `Una que ya conoces: ${c.titulo}.`]));
+  },
+  hablar(texto) {
+    toast('🦦 ' + texto);
+    if (!this.voz || !('speechSynthesis' in window)) return;
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(texto); u.lang = 'es-MX'; u.rate = 1.05; u.pitch = 1.1;
+      const voces = speechSynthesis.getVoices().filter(v => /^es/i.test(v.lang));
+      u.voice = voces.find(v => /es-MX/i.test(v.lang)) || voces.find(v => /es-US/i.test(v.lang)) || voces[0] || null;
+      const vol = A.volume, vvol = V.volume;
+      u.onstart = () => { A.volume = vol * 0.25; V.volume = vvol * 0.25; };
+      u.onend = u.onerror = () => { A.volume = vol; V.volume = vvol; };
+      speechSynthesis.speak(u);
+    } catch (e) {}
+  },
+};
+function tarjetaDJ() {
+  const g = DJ.gustos();
+  const texto = g.aprendiendo || !g.artistas.length
+    ? 'Pone música parecida a la que escuchas y te la presenta con su voz. Entre más escuches, mejor te conoce.'
+    : `Basado en tus ${g.escuchadas} reproducciones: ${g.artistas.slice(0, 3).join(', ')}${g.generos.length ? ' · ' + g.generos.slice(0, 2).join(', ') : ''}.`;
+  return `<div class="dj"><div class="dj-av"><img src="icons/logo-blanco.png" alt=""></div><div class="dj-tx"><h3>DJ Nutri</h3><p>${esc(texto)}</p>` +
+    `<div class="row-actions"><button class="btn pri" id="dj-go">${I.play}<span>${P.dj ? 'Nueva sesión' : 'Poner a DJ Nutri'}</span></button>` +
+    `<button class="btn sm" id="dj-voz">${DJ.voz ? 'Voz: sí' : 'Voz: no'}</button></div></div></div>`;
+}
+function activarDJ(v) {
+  const go = v.querySelector('#dj-go'); if (go) go.onclick = () => DJ.iniciar();
+  const vz = v.querySelector('#dj-voz'); if (vz) vz.onclick = () => { DJ.voz = !DJ.voz; localStorage.setItem('y-dj-voz', DJ.voz ? 'si' : 'no'); vz.textContent = DJ.voz ? 'Voz: sí' : 'Voz: no'; if (!DJ.voz) try { speechSynthesis.cancel(); } catch (e) {} };
+}
+
+/* ---------------- menú de Videos ---------------- */
+let ultimosVideos = null;
+const vistas = n => n >= 1e6 ? (n / 1e6).toFixed(1).replace('.0', '') + ' M de vistas' : n >= 1e3 ? Math.round(n / 1e3) + ' mil vistas' : n ? n + ' vistas' : '';
+const fechaV = f => /^\d{8}$/.test(f || '') ? new Date(+f.slice(0, 4), +f.slice(4, 6) - 1, +f.slice(6, 8)).toLocaleDateString('es-MX', {day: 'numeric', month: 'short', year: 'numeric'}) : '';
+function tarjetaVideo(x, i, grupo) {
+  return `<button class="vcard" data-g="${grupo}" data-i="${i}"><div class="th" style="background:${grad(x.titulo)}"><img src="${esc(x.miniatura)}" alt="" loading="lazy" referrerpolicy="no-referrer">${x.duracion ? `<span class="dur">${tiempo(x.duracion)}</span>` : ''}</div>` +
+    `<strong>${esc(x.titulo)}</strong><span>${esc([x.canal, vistas(x.vistas), fechaV(x.fecha)].filter(Boolean).join(' · '))}</span></button>`;
+}
+function vVideos(v) {
+  if (!Red.listo()) {
+    v.innerHTML = '<h1>Videos</h1>' + (Red.estado === 'buscando' ? '<p class="small">Buscando tu laptop…</p>' : '') + conectarHTML();
+    activarConectar(v, () => render());
+    return;
+  }
+  v.innerHTML = '<h1>Videos</h1><p class="lead">Busca un canal, el título de un video o pega un enlace de YouTube.</p>' +
+    '<form id="fv" class="row-actions" style="flex-wrap:nowrap"><input class="input" id="vq" type="search" style="flex:1;border-radius:999px;padding:0 18px" placeholder="Ej. el rubius omg, un título o un enlace" autocomplete="off"><button class="btn pri" type="submit">Buscar</button></form><div id="vr"></div>';
+  const q = v.querySelector('#vq'), vr = v.querySelector('#vr');
+  const pintar = () => {
+    const d = ultimosVideos?.d; if (!d) return;
+    const grupos = {c: d.canal?.videos || [], v: d.videos || []};
+    let h = '';
+    if (d.canal) h += `<div class="canal">${d.canal.foto ? `<img src="${esc(d.canal.foto)}" alt="" referrerpolicy="no-referrer">` : `<div class="cov" style="background:${grad(d.canal.nombre)}"><b>${esc((d.canal.nombre || '?').charAt(0))}</b></div>`}<div><h2>${esc(d.canal.nombre)}</h2><span class="small">Videos del más reciente al más antiguo</span></div></div>` +
+      (grupos.c.length ? '<div class="vgrid">' + grupos.c.map((x, i) => tarjetaVideo(x, i, 'c')).join('') + '</div>' : '<p class="small">Este canal no tiene videos públicos.</p>');
+    if (grupos.v.length) h += (d.canal ? '<h2>Más videos</h2>' : '') + '<div class="vgrid">' + grupos.v.map((x, i) => tarjetaVideo(x, i, 'v')).join('') + '</div>';
+    vr.innerHTML = h || '<div class="empty"><strong>Sin resultados</strong>Prueba con otras palabras.</div>';
+    vr.querySelectorAll('.vcard').forEach(b => b.onclick = () => { const lista = grupos[b.dataset.g]; abrirVideo(lista[+b.dataset.i], lista); });
+  };
+  v.querySelector('#fv').onsubmit = async e => {
+    e.preventDefault(); const t = q.value.trim(); if (!t) return;
+    vr.innerHTML = '<p class="small">Buscando…</p>';
+    try { ultimosVideos = {q: t, d: await Red.pedir('api/videos?q=' + encodeURIComponent(t))}; pintar(); }
+    catch (x) { vr.innerHTML = `<div class="empty"><strong>No pude buscar</strong>${esc(x.message)}</div>`; }
+  };
+  if (ultimosVideos) { q.value = ultimosVideos.q; pintar(); }
+}
+async function abrirVideo(x, lista) {
+  if (!A.paused) A.pause();
+  if (P.video) modoVideo(false);
+  let o = $('.vplayer');
+  if (!o) { o = document.createElement('div'); o.className = 'vplayer'; document.body.append(o); }
+  o.innerHTML = `<div class="bar"><button class="icon" data-x aria-label="Cerrar">${I.chev}</button><span class="small">Video</span><span></span></div>` +
+    `<video controls playsinline autoplay src="${esc(Red.url('api/video/' + x.vid))}"></video>` +
+    `<div class="vinfo"><h2>${esc(x.titulo)}</h2><p class="small">${esc([x.canal, vistas(x.vistas), fechaV(x.fecha)].filter(Boolean).join(' · '))}</p>` +
+    `<div class="row-actions"><button class="btn sm" data-esc>${I.play}<span>Escuchar como canción</span></button><button class="btn sm" data-dl>${I.down}<span>Descargar audio</span></button>${x.canal ? `<button class="btn sm" data-canal>Más de ${esc(x.canal)}</button>` : ''}</div></div>` +
+    '<h3>Recomendados</h3><div class="vgrid" data-rec><p class="small">Buscando videos parecidos…</p></div>';
+  const vid = o.querySelector('video');
+  vid.onerror = () => toast('No pude cargar este video.');
+  o.querySelector('[data-x]').onclick = () => { vid.pause(); vid.removeAttribute('src'); vid.load(); o.remove(); };
+  o.querySelector('[data-esc]').onclick = () => { vid.pause(); o.remove(); const c = cancionWeb({url: x.url, titulo: x.titulo, canal: x.canal, duracion: x.duracion, miniatura: x.miniatura}); P.tocar([c.id], 0, false, true); };
+  o.querySelector('[data-dl]').onclick = async () => { const dest = await elegirDestino(); if (!dest) return; descargarUno({url: x.url}, 'v:' + x.url, null, dest); toast('Descargando el audio…'); };
+  const bc = o.querySelector('[data-canal]'); if (bc) bc.onclick = () => { vid.pause(); o.remove(); ultimosVideos = null; location.hash = '#videos'; setTimeout(() => { const q = $('#vq'); if (q) { q.value = x.canal; $('#fv').requestSubmit(); } }, 50); };
+  o.scrollTop = 0;
+  let rec = (lista || []).filter(y => y.vid !== x.vid).slice(0, 4);
+  try {
+    const d = await Red.post('api/relacionadas', {cancion: {}, vid: x.vid});
+    const mix = (d.canciones || []).filter(r => r.url).map(r => ({vid: vidDe(r.url), titulo: r.titulo, canal: r.canal, duracion: r.duracion, miniatura: r.miniatura, url: r.url})).filter(y => y.vid && y.vid !== x.vid);
+    rec = [...mix, ...rec.filter(y => !mix.some(m => m.vid === y.vid))];
+  } catch (e) {}
+  if (!o.isConnected) return;
+  const box = o.querySelector('[data-rec]');
+  box.innerHTML = rec.length ? rec.map((y, i) => tarjetaVideo(y, i, 'r')).join('') : '<p class="small">No encontré recomendados.</p>';
+  box.querySelectorAll('.vcard').forEach(b => b.onclick = () => abrirVideo(rec[+b.dataset.i], rec));
 }
 
 /* ---------------- arranque ---------------- */
