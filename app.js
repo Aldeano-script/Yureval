@@ -176,10 +176,11 @@ const Local = {
     return this.urlAudio;
   },
   portada(c) { return c.portada ? this.blobUrl('portadas', c.id) : null; },
+  olvidar(store, id) { const k = store + id; const v = this.urls.get(k); this.urls.delete(k); if (v && v.then) v.then(u => { if (u) setTimeout(() => URL.revokeObjectURL(u), 60000); }).catch(() => {}); },
   blobUrl(store, id) {
     const k = store + id;
     if (this.urls.has(k)) return this.urls.get(k);
-    const p = this.enMemoria(store, id).then(b => b ? URL.createObjectURL(b) : null).catch(() => { this.urls.delete(k); return null; });
+    const p = this.enMemoria(store, id).then(b => { if (!b) this.urls.delete(k); return b ? URL.createObjectURL(b) : null; }).catch(() => { this.urls.delete(k); return null; });
     this.urls.set(k, p);
     return p;
   },
@@ -456,7 +457,8 @@ function portadaHTML(c, clase = '') {
   if (c && c.web && /^https:\/\//.test(c.img || '')) return `<div class="cov ${clase}" style="background:${grad(c.titulo)}"><img src="${esc(c.img)}" alt="" loading="lazy" referrerpolicy="no-referrer"></div>`;
   const letra = esc((c?.titulo || c?.nombre || '♪').trim().charAt(0).toUpperCase() || '♪');
   const fondo = grad(c?.album || c?.artista || c?.titulo || c?.nombre || 'x');
-  return `<div class="cov ${clase}" style="background:${fondo}" data-cov="${c && c.portada ? esc(c.id) : ''}"><b>${letra}</b></div>`;
+  const id = c && c.id && !c.web && (c.portada || S === Local) ? esc(c.id) : '';
+  return `<div class="cov ${clase}" style="background:${fondo}" data-cov="${id}"><b>${letra}</b></div>`;
 }
 function llenarPortadas(raiz = document) {
   raiz.querySelectorAll('[data-plcov]:not([data-ok])').forEach(async el => {
@@ -468,9 +470,50 @@ function llenarPortadas(raiz = document) {
   raiz.querySelectorAll('[data-cov]:not([data-cov=""]):not([data-ok])').forEach(async el => {
     el.dataset.ok = '1';
     const c = E.porId.get(el.dataset.cov); if (!c) return;
-    const u = await S.portada(c); if (!u) return;
-    const img = new Image(); img.alt = ''; img.decoding = 'async'; img.loading = 'lazy';
-    img.onload = () => { el.replaceChildren(img); }; img.src = u;
+    for (let intento = 0; intento < 2; intento++) {
+      const u = await turnoPortada(() => portadaDe(c, intento > 0)); if (!u) return;
+      if (await ponerImagen(el, u)) return;
+      if (S === Local) Local.olvidar('portadas', c.id);  // el enlace dejó de servir: se lee otra vez
+    }
+  });
+}
+/* las portadas se leen de pocas en pocas: en iPhone, leer muchas a la vez de la base de datos falla */
+let portadasLeyendo = 0; const portadasEspera = [];
+async function turnoPortada(f) {
+  if (portadasLeyendo >= 3) await new Promise(r => portadasEspera.push(r));
+  portadasLeyendo++;
+  try { return await f(); } catch (e) { return null; } finally { portadasLeyendo--; const r = portadasEspera.shift(); if (r) r(); }
+}
+const portadasPedidas = new Set();
+async function portadaDe(c, otraVez) {
+  if (c.portada) {
+    for (let i = 0; i < (otraVez ? 1 : 2); i++) {
+      const u = await S.portada(c); if (u) return u;
+      if (S === Local) { Local.olvidar('portadas', c.id); await sleep(300); }
+    }
+  }
+  // en el teléfono: si la canción no trae portada, se pide a tu laptop (cuando está conectada) y se guarda
+  if (S === Local && Red.listo() && !portadasPedidas.has(c.id)) {
+    portadasPedidas.add(c.id);
+    try {
+      const r = await fetch(Red.url('api/portada/' + c.id));
+      if (r.ok && /^image\//.test(r.headers.get('content-type') || '')) {
+        const b = new Blob([await r.arrayBuffer()], {type: r.headers.get('content-type')});
+        await Local.tx('portadas', 'readwrite', s => s.put(b, c.id));
+        if (!c.portada) { c.portada = true; await Local.tx('canciones', 'readwrite', s => s.put(c, c.id)); }
+        Local.olvidar('portadas', c.id);
+        return await S.portada(c);
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+function ponerImagen(el, u) {
+  return new Promise(ok => {
+    const img = new Image(); img.alt = ''; img.decoding = 'async';
+    img.onload = () => { el.replaceChildren(img); ok(true); };
+    img.onerror = () => ok(false);
+    img.src = u;
   });
 }
 function portadaPl(p, ids, clase = '') {
@@ -1544,7 +1587,7 @@ async function vigilar() {
   try { await cargar(); } catch (e) { $('#view').innerHTML = '<div class="empty"><strong>No pude abrir tu biblioteca</strong>' + esc(e.message) + '</div>'; return; }
   if (S.modo === 'celular' && localStorage.getItem('y-codigo')) {
     Red.estado = 'buscando';
-    conectarLaptop(localStorage.getItem('y-codigo'), true).then(ok => { if (['buscar', 'importar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) render(); }).catch(() => {});
+    conectarLaptop(localStorage.getItem('y-codigo'), true).then(ok => { if (ok && E.canciones.some(c => !c.portada) || ['buscar', 'importar'].includes((location.hash.slice(1) || 'inicio').split('/')[0])) { render(); if (P.actual()) P.pintarInfo(); } }).catch(() => {});
   }
   await render();
   P.restaurar();
