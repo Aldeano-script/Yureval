@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from difflib import SequenceMatcher
 import webbrowser
 import zipfile
 from datetime import datetime
@@ -232,27 +233,33 @@ def vid_de(url):
     return v if VID_RE.match(v or "") else None
 
 
-def resolver_stream(vid, forzar=False):
+FORMATO_VIDEO = ("best[ext=mp4][vcodec!=none][acodec!=none][height<=720]/18/"
+                 "best[vcodec!=none][acodec!=none][height<=720]/best[vcodec!=none][acodec!=none]")
+
+
+def resolver_stream(vid, forzar=False, modo="audio"):
     ahora = time.time()
+    clave = vid if modo == "audio" else "v:" + vid
     with CANDADO_STREAM:
-        s = STREAMS.get(vid)
+        s = STREAMS.get(clave)
         if s and not forzar and s["vence"] > ahora + 120:
             return s
-    opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
-                "js_runtimes": JS, "format": "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"}
+    opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "js_runtimes": JS,
+                "format": FORMATO_VIDEO if modo == "video" else "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"}
     with yt_dlp.YoutubeDL(opciones) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False) or {}
     url = info.get("url")
     if not url:
-        raise RuntimeError("No encontré el audio de esa canción.")
+        raise RuntimeError("No encontré el video." if modo == "video" else "No encontré el audio de esa canción.")
     vence = (parse_qs(urlparse(url).query).get("expire") or [""])[0]
     vence = int(vence) if vence.isdigit() else ahora + 3 * 3600
     ext = info.get("ext") or ""
     s = {"url": url, "cabeceras": dict(info.get("http_headers") or {}),
-         "tipo": {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm", "mp3": "audio/mpeg"}.get(ext, "audio/mp4"),
+         "tipo": ({"mp4": "video/mp4", "webm": "video/webm"}.get(ext, "video/mp4") if modo == "video" else
+                  {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm", "mp3": "audio/mpeg"}.get(ext, "audio/mp4")),
          "vence": min(vence, ahora + 5 * 3600), "titulo": info.get("title") or "", "duracion": info.get("duration") or 0}
     with CANDADO_STREAM:
-        STREAMS[vid] = s
+        STREAMS[clave] = s
         if len(STREAMS) > 400:
             for k in sorted(STREAMS, key=lambda k: STREAMS[k]["vence"])[:100]:
                 STREAMS.pop(k, None)
@@ -675,6 +682,91 @@ def buscar_videos(q):
                     "duracion": int(e.get("duration") or 0), "miniatura": mini,
                     "url": f"https://www.youtube.com/watch?v={e['id']}"})
     return res
+
+
+def _video_de(e, canal=""):
+    vid = e.get("id") or vid_de(e.get("url") or "")
+    if not vid or not VID_RE.match(vid) or e.get("live_status") in ("is_live", "is_upcoming"):
+        return None
+    return {"vid": vid, "titulo": e.get("title") or "", "canal": e.get("channel") or e.get("uploader") or canal,
+            "duracion": int(e.get("duration") or 0), "vistas": int(e.get("view_count") or 0),
+            "fecha": e.get("upload_date") or "", "miniatura": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+            "url": f"https://www.youtube.com/watch?v={vid}"}
+
+
+CANAL_RE = re.compile(r"^https?://(?:www\.|m\.)?youtube\.com/(@[\w.-]+|channel/UC[\w-]{22}|c/[\w.-]+|user/[\w.-]+)", re.I)
+
+
+def videos_de_canal(url_canal, cuantos=40):
+    """Los videos de un canal, del más reciente al más antiguo (así los da YouTube en su pestaña Videos)."""
+    base = CANAL_RE.match(url_canal)
+    url = (base.group(0) if base else url_canal.rstrip("/")) + "/videos"
+    opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+                "js_runtimes": JS, "playlistend": cuantos}
+    with yt_dlp.YoutubeDL(opciones) as ydl:
+        info = ydl.extract_info(url, download=False) or {}
+    nombre = info.get("channel") or info.get("uploader") or re.sub(r" - Videos$", "", info.get("title") or "")
+    foto = ""
+    for t in info.get("thumbnails") or []:
+        if t.get("url") and (t.get("id") == "avatar_uncropped" or "avatar" in str(t.get("id"))):
+            foto = t["url"]
+    videos = [v for v in (_video_de(e, nombre) for e in info.get("entries") or [] if e) if v]
+    return {"nombre": nombre, "url": url[:-7], "foto": foto, "videos": videos}
+
+
+def buscar_videos_completo(q):
+    """Menú de Videos: un enlace o id abre ese video; el nombre de un canal trae sus videos más recientes;
+    cualquier otra cosa busca videos por título."""
+    vid = vid_de(q) or (q if VID_RE.match(q) and not q.isalpha() else "")
+    if vid:
+        opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "js_runtimes": JS}
+        with yt_dlp.YoutubeDL(opciones) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False, process=False) or {}
+        v = _video_de(dict(info, id=vid))
+        return {"canal": None, "videos": [v] if v else []}
+    if CANAL_RE.match(q):
+        return {"canal": videos_de_canal(q), "videos": []}
+    canal, videos = None, []
+
+    def buscar_canal():
+        nonlocal canal
+        try:
+            opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+                        "js_runtimes": JS, "playlistend": 3}
+            url = "https://www.youtube.com/results?" + urlencode({"search_query": q, "sp": "EgIQAg=="})
+            with yt_dlp.YoutubeDL(opciones) as ydl:
+                info = ydl.extract_info(url, download=False) or {}
+            for e in info.get("entries") or []:
+                nombre = e.get("channel") or e.get("title") or e.get("uploader") or ""
+                u = e.get("channel_url") or e.get("url") or ""
+                a, b = _norm(nombre).replace(" ", ""), _norm(q).replace(" ", "")
+                if not u or not a:
+                    continue
+                if a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.75:
+                    canal = videos_de_canal(u)
+                    if not canal.get("nombre"):
+                        canal["nombre"] = nombre
+                break
+        except Exception:
+            canal = None
+
+    def buscar_titulo():
+        nonlocal videos
+        opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+                    "skip_download": True, "js_runtimes": JS}
+        with yt_dlp.YoutubeDL(opciones) as ydl:
+            info = ydl.extract_info(f"ytsearch24:{q}", download=False) or {}
+        videos = [v for v in (_video_de(e) for e in info.get("entries") or [] if e) if v]
+
+    hilos = [threading.Thread(target=buscar_canal), threading.Thread(target=buscar_titulo)]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join(60)
+    if canal:
+        ya = {v["vid"] for v in canal["videos"]}
+        videos = [v for v in videos if v["vid"] not in ya]
+    return {"canal": canal, "videos": videos}
 
 
 def buscar(q):
@@ -1251,7 +1343,7 @@ class Manejador(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def _stream(self, vid):
+    def _stream(self, vid, modo="audio"):
         import urllib.error
         import urllib.request
         rango = self.headers.get("Range")
@@ -1262,7 +1354,7 @@ class Manejador(BaseHTTPRequestHandler):
             if intento in (1, 2):
                 time.sleep(1.5 * intento)
             try:
-                s = resolver_stream(vid, forzar=intento == 3)
+                s = resolver_stream(vid, forzar=intento == 3, modo=modo)
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": mensaje_error(e)}, 502)
             h = dict(s["cabeceras"])
@@ -1307,6 +1399,15 @@ class Manejador(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/stream/([A-Za-z0-9_-]{11})", ruta)
         if m:
             return self._stream(m.group(1))
+        m = re.fullmatch(r"/api/video/([A-Za-z0-9_-]{11})", ruta)
+        if m:
+            return self._stream(m.group(1), "video")
+        if ruta == "/api/videos":
+            q = self._consulta("q").strip()[:300]
+            try:
+                return self._json(buscar_videos_completo(q) if q else {"canal": None, "videos": []})
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": mensaje_error(e)}, 502)
         m = re.fullmatch(r"/api/cancion/([0-9a-f]{16})", ruta)
         if m:
             BIB.escanear()
@@ -1626,7 +1727,7 @@ def resumen_lote(lote):
 MIGRACIONES = {}
 
 # ---------------- acceso del celular por internet ----------------
-REMOTO_GET = re.compile(r"^/api/(info|buscar|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
+REMOTO_GET = re.compile(r"^/api/(info|buscar|videos|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|video/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
                         r"portada/[0-9a-f]{16}|cancion/[0-9a-f]{16}|lote/[0-9a-f]{12}|playlists/[0-9a-f]{12}/portada)$")
 REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar|lote|migrar|migrar/leer|lote/[0-9a-f]{12}/(?:detener|reanudar|descartar))$")
 CODIGO = ""

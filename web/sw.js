@@ -1,6 +1,6 @@
 /* Yureval: guarda la app para que abra sin conexión. La música vive en IndexedDB (celular)
    o la sirve el programa de la laptop; las rutas api/ nunca se guardan aquí. */
-const VERSION = 'yureval-v7';
+const VERSION = 'yureval-v8';
 const ARCHIVOS = ['./', 'index.html', 'app.css', 'app.js', 'encoder.js', 'vendor/qrcode.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png', 'icons/apple-touch-icon.png', 'icons/favicon.png'];
 self.addEventListener('install', e => {

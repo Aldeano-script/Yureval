@@ -155,7 +155,7 @@ class Biblioteca:
                     if "agregada" not in meta:
                         meta["agregada"] = int(st.st_mtime * 1000)
                     vistos[cid] = dict(datos, id=cid, ruta=ruta, carpeta=os.path.dirname(rel),
-                                       agregada=meta["agregada"])
+                                       agregada=meta["agregada"], video=meta.get("video", ""))
                     if not meta.get("buscado2") and cid not in self.cola and (
                             datos["genero"] == SIN_GENERO or not datos["portada"]):
                         self.cola.append(cid)
