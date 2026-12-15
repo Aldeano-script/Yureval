@@ -684,7 +684,11 @@ const esIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platfor
 const instalada = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 let avisoInstalar = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); avisoInstalar = e; if ((location.hash.slice(1) || 'inicio') === 'inicio') render(); });
+const INSTALADOR = 'https://github.com/Aldeano-script/Yureval/releases/latest/download/Yureval-Instalador.exe';
 function guiaInstalar() {
+  // en una computadora con Windows (desde la página web): la app de escritorio completa
+  if (S.modo === 'celular' && /Windows NT/.test(navigator.userAgent) && !/Mobile/.test(navigator.userAgent))
+    return `<div class="box guia"><h3>Yureval para tu laptop</h3><p>Instálala en Windows: busca y descarga música, escúchala sin internet, ánclala a la barra de tareas y pásala a tu celular.</p><a class="btn pri" href="${INSTALADOR}">${I.down} Descargar instalador para Windows</a><p class="small">Si Windows dice que protegió tu PC, pulsa <b>Más información</b> y luego <b>Ejecutar de todas formas</b>.</p></div>`;
   if (S.modo !== 'celular' || instalada()) return '';
   if (esIOS) {
     const otro = /CriOS|FxiOS|EdgiOS|OPiOS|GSA|Instagram|FBAN|FBAV|Line\/|GitHub|Twitter|DuckDuckGo/i.test(navigator.userAgent);
@@ -1205,6 +1209,8 @@ async function vCelular(v) {
       '<div class="box"><span class="num">2</span><h3>Baja tu música al teléfono</h3><p>No encontré la red Wi-Fi de esta laptop. Conéctala a tu Wi-Fi y vuelve a abrir esta pantalla.</p></div>') +
     '<div class="box"><span class="num">3</span><h3>Agrega el ZIP en la app</h3><p>En Yureval del celular entra a <b>Agregar música</b> y elige el ZIP que descargaste. Se agregan las canciones con su portada, género y playlists.</p></div></div>' +
     '<h2>O descarga el ZIP aquí</h2><div class="row-actions"><a class="btn" href="api/exportar">Toda la biblioteca</a>' + E.playlists.map(p => `<a class="btn" href="api/exportar/${esc(p.id)}">${esc(p.nombre)}</a>`).join('') + '</div>';
+  v.insertAdjacentHTML('beforeend', `<div class="box"><h3>Compartir Yureval</h3><p>Para que alguien más la instale en su laptop con Windows, mándale este enlace. Se descarga un solo archivo: lo abre, pulsa <b>Instalar</b> y listo.</p><p class="small" style="word-break:break-all">${INSTALADOR}</p><button class="btn pri" id="compartir">Copiar enlace</button></div>`);
+  v.querySelector('#compartir').onclick = async () => { try { if (navigator.share) await navigator.share({title: 'Yureval', url: INSTALADOR}); else { await navigator.clipboard.writeText(INSTALADOR); toast('Enlace copiado'); } } catch (e) { try { await navigator.clipboard.writeText(INSTALADOR); toast('Enlace copiado'); } catch (x) { toast(INSTALADOR); } } };
   v.querySelector('#ncod').onclick = async () => {
     if (!await confirmar('¿Cambiar el código?', 'El celular que ya está conectado tendrá que escribir el código nuevo.', 'Cambiar')) return;
     try { await Servidor.post('api/remoto/nuevo-codigo'); render(); } catch (e) { toast(e.message); }
