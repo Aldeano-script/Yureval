@@ -690,11 +690,14 @@ def _video_de(e, canal=""):
         return None
     return {"vid": vid, "titulo": e.get("title") or "", "canal": e.get("channel") or e.get("uploader") or canal,
             "duracion": int(e.get("duration") or 0), "vistas": int(e.get("view_count") or 0),
-            "fecha": e.get("upload_date") or "", "miniatura": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+            "fecha": e.get("upload_date") or (time.strftime("%Y%m%d", time.gmtime(e["timestamp"])) if e.get("timestamp") else ""), "miniatura": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
             "url": f"https://www.youtube.com/watch?v={vid}"}
 
 
 CANAL_RE = re.compile(r"^https?://(?:www\.|m\.)?youtube\.com/(@[\w.-]+|channel/UC[\w-]{22}|c/[\w.-]+|user/[\w.-]+)", re.I)
+
+
+FECHAS_APROX = {"youtubetab": {"approximate_date": [""]}, "youtube": {"approximate_date": [""]}}
 
 
 def videos_de_canal(url_canal, cuantos=40):
@@ -702,7 +705,7 @@ def videos_de_canal(url_canal, cuantos=40):
     base = CANAL_RE.match(url_canal)
     url = (base.group(0) if base else url_canal.rstrip("/")) + "/videos"
     opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-                "js_runtimes": JS, "playlistend": cuantos}
+                "js_runtimes": JS, "playlistend": cuantos, "extractor_args": FECHAS_APROX}
     with yt_dlp.YoutubeDL(opciones) as ydl:
         info = ydl.extract_info(url, download=False) or {}
     nombre = info.get("channel") or info.get("uploader") or re.sub(r" - Videos$", "", info.get("title") or "")
@@ -742,10 +745,14 @@ def buscar_videos_completo(q):
                 a, b = _norm(nombre).replace(" ", ""), _norm(q).replace(" ", "")
                 if not u or not a:
                     continue
-                if a == b or a in b or b in a or SequenceMatcher(None, a, b).ratio() >= 0.75:
-                    canal = videos_de_canal(u)
-                    if not canal.get("nombre"):
-                        canal["nombre"] = nombre
+                corto, largo = sorted((a, b), key=len)
+                parecido = a == b or SequenceMatcher(None, a, b).ratio() >= 0.8 or (corto in largo and len(corto) >= 0.75 * len(largo))
+                if parecido:
+                    c = videos_de_canal(u)
+                    if len(c.get("videos") or []) >= 3:  # un "canal" con un solo video suele ser un título, no un canal
+                        canal = c
+                        if not canal.get("nombre"):
+                            canal["nombre"] = nombre
                 break
         except Exception:
             canal = None
@@ -753,7 +760,7 @@ def buscar_videos_completo(q):
     def buscar_titulo():
         nonlocal videos
         opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-                    "skip_download": True, "js_runtimes": JS}
+                    "skip_download": True, "js_runtimes": JS, "extractor_args": FECHAS_APROX}
         with yt_dlp.YoutubeDL(opciones) as ydl:
             info = ydl.extract_info(f"ytsearch24:{q}", download=False) or {}
         videos = [v for v in (_video_de(e) for e in info.get("entries") or [] if e) if v]

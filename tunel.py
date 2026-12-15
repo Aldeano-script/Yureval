@@ -103,6 +103,8 @@ class Tunel:
         self.proceso = None
         self.trabajo = _Trabajo()
         self.publicado = 0
+        self.fallos_cf = 0     # si Cloudflare falla seguido, se usa localhost.run (gratis, por SSH)
+        self.intento = 0
 
     def info(self):
         return {"estado": self.estado, "url": self.url, "error": self.error, "codigo": self.codigo,
@@ -138,6 +140,61 @@ class Tunel:
         return str(destino)
 
     def _abrir(self):
+        self.intento += 1
+        ssh = shutil.which("ssh") or (r"C:\Windows\System32\OpenSSH\ssh.exe" if os.path.exists(r"C:\Windows\System32\OpenSSH\ssh.exe") else None)
+        if ssh and self.fallos_cf >= 2 and self.intento % 4 != 0:  # cada tanto se vuelve a probar Cloudflare
+            return self._abrir_ssh(ssh)
+        try:
+            self._abrir_cloudflare()
+            self.fallos_cf = 0
+        except Exception:
+            self.fallos_cf += 1
+            raise
+
+    def _abrir_ssh(self, ssh):
+        """Respaldo: localhost.run da una dirección https sin cuenta, con el SSH que ya trae Windows."""
+        self.estado = "conectando"
+        banderas = 0x08000000 if platform.system() == "Windows" else 0
+        self.proceso = subprocess.Popen(
+            [ssh, "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+             "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "-T",
+             "-R", f"80:127.0.0.1:{self.puerto}", "nokey@localhost.run"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=banderas)
+        self.trabajo.agregar(self.proceso)
+        fin = time.time() + 45
+        for linea in iter(self.proceso.stdout.readline, b""):
+            t = linea.decode("utf-8", "replace")
+            m = re.search(r"https://[a-z0-9-]+\.lhr\.life", t)
+            if m:
+                self.url = m.group(0)
+                break
+            if time.time() > fin:
+                break
+        if not self.url:
+            raise RuntimeError("El túnel de respaldo no dio una dirección.")
+        threading.Thread(target=lambda: [None for _ in iter(self.proceso.stdout.readline, b"")], daemon=True).start()
+        if not self._responde(40):
+            raise RuntimeError("El túnel de respaldo no respondió. Reintentando…")
+        self.estado = "listo"
+        self.error = ""
+        self._publicar()
+
+    def _responde(self, segundos):
+        fin = time.time() + segundos
+        while time.time() < fin:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(
+                        self.url + "/api/info?k=" + self.codigo, headers=self.agente), timeout=10) as r:
+                    if r.status == 200:
+                        return True
+            except Exception:
+                pass
+            if self.proceso and self.proceso.poll() is not None:
+                return False
+            time.sleep(3)
+        return False
+
+    def _abrir_cloudflare(self):
         binario = self._binario()
         self.estado = "conectando"
         banderas = 0x08000000 if platform.system() == "Windows" else 0  # CREATE_NO_WINDOW
