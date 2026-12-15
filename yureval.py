@@ -595,7 +595,8 @@ def buscar_canciones(q):
     palabras = set(_norm(q).split())
     malas = ("lullaby", "cuna", "instrumental", "karaoke", "tribute", "cover", "piano version", "made famous",
              "originally performed", "8 bit", "8-bit", "music box", "cajita", "remake", "workout", "bpm",
-             "dance version", "remix", "orchestra", "hits orchestra", "sped up", "slowed", "acoustic version")
+             "dance version", "remix", "orchestra", "hits orchestra", "sped up", "slowed", "acoustic version",
+             "violin", "piano cover", "guitar", "sax", "cello", "lofi", "lo-fi", "8d")
     res = []
     for r in datos.get("results", []):
         if r.get("kind") != "song" or not r.get("trackName"):
@@ -611,8 +612,9 @@ def buscar_canciones(q):
         tokens = set(texto.split())
         p = len(palabras & tokens) / max(1, len(palabras))
         art = set(_norm(" ".join(c["artistas"])).split())
-        if art and art <= palabras:
-            p += 2.0  # el artista que escribiste pesa más que todo lo demás
+        uno = [set(_norm(x).split()) for x in re.split(r"\s*(?:,|&|\bfeat\.?|\bft\.?|\bx\b)\s*", " , ".join(c["artistas"])) if x.strip()]
+        if (art and art <= palabras) or any(u and u <= palabras for u in uno):
+            p += 2.0  # el artista que escribiste pesa más que todo lo demás (aunque la canción tenga más artistas)
         bajo = (c["titulo"] + " " + " ".join(c["artistas"]) + " " + c["album"]).lower()
         if any(m in bajo and m not in q.lower() for m in malas):
             p -= 1.0
