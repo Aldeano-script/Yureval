@@ -94,6 +94,58 @@ def actualizar_ytdlp():
         print("No pude revisar si hay un yt-dlp más nuevo:", e)
 
 
+REPO = "Aldeano-script/Yureval"
+ARCHIVOS_APP = ("yureval.py", "biblioteca.py", "migrar.py", "tunel.py")
+
+
+def actualizar_codigo():
+    """Yureval se actualiza solo: si hay una versión nueva en GitHub, baja su código (no la música ni tus datos)
+    y la usa desde la próxima vez que se abre... o desde ahora, si se bajó al arrancar."""
+    destino = DATOS / "codigo"
+    marca = destino / "VERSION-SHA"
+    actual = marca.read_text().strip() if marca.exists() else ""
+    if PRUEBA or os.environ.get("YUREVAL_SIN_ACTUALIZAR") == "1":
+        return
+    try:
+        req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/commits/main",
+                                     headers={"Accept": "application/vnd.github.sha", "User-Agent": "Yureval"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            sha = r.read().decode().strip()
+        if not sha or sha == actual or len(sha) != 40:
+            return
+        with urllib.request.urlopen(f"https://codeload.github.com/{REPO}/zip/{sha}", timeout=60) as r:
+            datos = r.read()
+        import io
+        import py_compile
+        import shutil
+        tmp = DATOS / "codigo-nuevo"
+        shutil.rmtree(tmp, ignore_errors=True)
+        with zipfile.ZipFile(io.BytesIO(datos)) as z:
+            raiz = z.namelist()[0].split("/")[0] + "/"
+            for n in z.namelist():
+                rel = n[len(raiz):]
+                if not rel or n.endswith("/"):
+                    continue
+                if rel in ARCHIVOS_APP or rel.startswith("web/"):
+                    ruta = tmp / rel
+                    ruta.parent.mkdir(parents=True, exist_ok=True)
+                    ruta.write_bytes(z.read(n))
+        for f in ARCHIVOS_APP:  # si algo viene roto, se queda la versión que ya funcionaba
+            py_compile.compile(str(tmp / f), doraise=True, cfile=str(tmp / "__pycache__" / (f + "c")))
+        if not (tmp / "web" / "index.html").exists():
+            raise RuntimeError("falta la página")
+        (tmp / "VERSION-SHA").write_text(sha)
+        viejo = DATOS / "codigo-viejo"
+        shutil.rmtree(viejo, ignore_errors=True)
+        if destino.exists():
+            destino.rename(viejo)
+        tmp.rename(destino)
+        shutil.rmtree(viejo, ignore_errors=True)
+        print("Yureval actualizado a", sha[:7])
+    except Exception as e:
+        print("No pude revisar si hay una versión nueva de Yureval:", e)
+
+
 def ya_abierto():
     """Si Yureval ya está abierto (otra ventana o la versión de siempre), su dirección."""
     for puerto in [8777 + i for i in range(20)] + [8765]:
@@ -108,9 +160,25 @@ def ya_abierto():
 
 def arrancar_servidor():
     actualizar_ytdlp()
+    actualizar_codigo()
     if (DATOS / "componentes" / "yt_dlp").exists():
         sys.path.insert(0, str(DATOS / "componentes"))
+    nuevo = DATOS / "codigo"
+    if all((nuevo / f).exists() for f in ARCHIVOS_APP) and (nuevo / "web" / "index.html").exists():
+        # la versión más nueva, bajada de GitHub (va antes que la que trae el instalador)
+        try:
+            import importlib.util
+            for nombre in ("biblioteca", "migrar", "tunel", "yureval"):
+                spec = importlib.util.spec_from_file_location(nombre, nuevo / (nombre + ".py"))
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[nombre] = mod
+                spec.loader.exec_module(mod)
+        except Exception as e:
+            print("La versión nueva no arrancó; uso la del instalador:", e)
+            for nombre in ("biblioteca", "migrar", "tunel", "yureval"):
+                sys.modules.pop(nombre, None)
     import yureval
+    print("Código de Yureval en uso:", yureval.__file__)
     hilo = threading.Thread(target=yureval.main, daemon=True)
     hilo.start()
     for _ in range(600):
