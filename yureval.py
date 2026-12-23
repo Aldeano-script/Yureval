@@ -792,7 +792,36 @@ def _video_de(e, canal=""):
 CANAL_RE = re.compile(r"^https?://(?:www\.|m\.)?youtube\.com/(@[\w.-]+|channel/UC[\w-]{22}|c/[\w.-]+|user/[\w.-]+)", re.I)
 
 
-FECHAS_APROX = {"youtubetab": {"approximate_date": [""]}, "youtube": {"approximate_date": [""], "lang": ["es-419"]}}
+FECHAS_APROX = {"youtubetab": {"approximate_date": [""]}, "youtube": {"approximate_date": [""]}}
+
+
+def extraer_en_espanol(url, opciones):
+    """Lista de videos con títulos en español y fechas completas: YouTube en español da las fechas en un
+    formato que yt-dlp no siempre entiende, así que la lista se pide dos veces a la vez (en inglés para
+    las fechas y el orden, en español para los títulos) y se juntan."""
+    res = {}
+
+    def pedir(clave, ops):
+        try:
+            with yt_dlp.YoutubeDL(ops) as ydl:
+                res[clave] = ydl.extract_info(url, download=False) or {}
+        except Exception as e:  # noqa: BLE001
+            res[clave + "_error"] = e
+    es = dict(opciones, extractor_args={"youtubetab": {"approximate_date": [""]},
+                                         "youtube": {"approximate_date": [""], "lang": ["es-419"]}})
+    hilos = [threading.Thread(target=pedir, args=("en", opciones)), threading.Thread(target=pedir, args=("es", es))]
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join(60)
+    info = res.get("en") or res.get("es")
+    if info is None:
+        raise res.get("en_error") or res.get("es_error") or RuntimeError("YouTube no respondió.")
+    titulos = {e.get("id"): e.get("title") for e in (res.get("es") or {}).get("entries") or [] if e and e.get("id") and e.get("title")}
+    for e in info.get("entries") or []:
+        if e and titulos.get(e.get("id")):
+            e["title"] = titulos[e["id"]]
+    return info
 VIDEO_ES = {"youtube": {"lang": ["es-419"]}}   # títulos traducidos al español cuando el video los tiene
 
 _UNIDADES_ES = {"segundo": "second", "minuto": "minute", "hora": "hour", "dia": "day", "día": "day",
@@ -842,8 +871,7 @@ def videos_de_canal(url_canal, cuantos=40):
     url = (base.group(0) if base else url_canal.rstrip("/")) + "/videos"
     opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
                 "js_runtimes": JS, "playlistend": cuantos, "extractor_args": FECHAS_APROX}
-    with yt_dlp.YoutubeDL(opciones) as ydl:
-        info = ydl.extract_info(url, download=False) or {}
+    info = extraer_en_espanol(url, opciones)
     nombre = info.get("channel") or info.get("uploader") or re.sub(r" - Videos$", "", info.get("title") or "")
     foto = ""
     for t in info.get("thumbnails") or []:
@@ -898,8 +926,7 @@ def buscar_videos_completo(q):
         nonlocal videos
         opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
                     "skip_download": True, "js_runtimes": JS, "extractor_args": FECHAS_APROX}
-        with yt_dlp.YoutubeDL(opciones) as ydl:
-            info = ydl.extract_info(f"ytsearch24:{q}", download=False) or {}
+        info = extraer_en_espanol(f"ytsearch24:{q}", opciones)
         videos = [v for v in (_video_de(e) for e in info.get("entries") or [] if e) if v]
 
     hilos = [threading.Thread(target=buscar_canal), threading.Thread(target=buscar_titulo)]
