@@ -496,7 +496,7 @@ const Reconexion = {
     } catch (e) {} finally { this.revisando = false; }
   },
 };
-document.addEventListener('pointerdown', () => { if (typeof P !== 'undefined' && P.dj && DJ.voz) DJ.desbloquear(); }, {passive: true});
+for (const ev of ['pointerdown', 'touchend', 'click']) document.addEventListener(ev, () => { if (DJ.voz && !(DJ.abierto && DJ.ctx && DJ.ctx.state === 'running')) DJ.desbloquear(); }, {passive: true});
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S && S.modo !== 'laptop') { Reconexion.iniciar(); Reconexion.revisar(true); } });
 async function conectarLaptop(codigo, silencioso) {
   codigo = String(codigo || '').trim().toUpperCase();
@@ -1901,11 +1901,21 @@ const DJ = {
   },
   turnoVoz: 0, ctx: null, fuenteVoz: null,
   /* El audio de la voz se toca con Web Audio: así suena encima de la música también en iPhone. */
+  /* iPhone solo deja sonar audio que empezó con un toque: en el primer toque se "abre" el canal de la voz
+     (con un sonido mudo) y desde ahí DJ Nutri puede hablar solo, aunque el iPhone esté en silencio. */
   desbloquear() {
+    try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch (e) {}
     try {
       const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
       if (!this.ctx) this.ctx = new AC();
       if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+      if (!this.abierto) {
+        const b = this.ctx.createBuffer(1, 1, 22050), src = this.ctx.createBufferSource();
+        src.buffer = b; src.connect(this.ctx.destination); src.start(0); this.abierto = true;
+      }
+    } catch (e) {}
+    try {
+      if (!this.vozLista && 'speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); this.vozLista = true; }
     } catch (e) {}
   },
   /* voz neuronal (natural, no robótica) que genera tu laptop; si no está conectada, la mejor voz del equipo */
@@ -1920,6 +1930,7 @@ const DJ = {
       const bajar = () => { A.volume = vol * 0.3; V.volume = vvol * 0.3; };
       const subir = () => { A.volume = vol; V.volume = vvol; };
       this.desbloquear();
+      if (this.ctx && this.ctx.state !== 'running') { try { await Promise.race([this.ctx.resume(), sleep(800)]); } catch (e) {} }
       if (this.ctx && this.ctx.state === 'running') {
         const buf = await new Promise((ok, no) => { const p = this.ctx.decodeAudioData(datos, ok, no); if (p && p.catch) p.catch(no); });
         try { this.fuenteVoz?.stop(); } catch (e) {}
