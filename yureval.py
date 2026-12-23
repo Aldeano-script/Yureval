@@ -266,6 +266,100 @@ def resolver_stream(vid, forzar=False, modo="audio"):
     return s
 
 
+# ---------------- voz natural de DJ Nutri ----------------
+VOZ_DJ = "es-MX-DaliaNeural"   # voz neuronal de Microsoft: cálida y natural, en español de México
+VOCES = {}
+CANDADO_VOZ = threading.Lock()
+
+
+def hay_voz():
+    try:
+        import edge_tts  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def voz_natural(texto, voz=VOZ_DJ):
+    """Lo que dice DJ Nutri, con una voz neuronal (la misma de "Leer en voz alta" de Edge), como mp3."""
+    texto = re.sub(r"\s+", " ", str(texto or "")).strip()[:400]
+    if not texto:
+        raise RuntimeError("Sin texto")
+    clave = voz + "|" + texto
+    with CANDADO_VOZ:
+        if clave in VOCES:
+            return VOCES[clave]
+    import asyncio
+    import edge_tts
+
+    async def hablar():
+        partes = []
+        com = edge_tts.Communicate(texto, voz, rate="+6%", pitch="+2Hz")
+        async for trozo in com.stream():
+            if trozo.get("type") == "audio" and trozo.get("data"):
+                partes.append(trozo["data"])
+        return b"".join(partes)
+    audio = asyncio.run(hablar())
+    if len(audio) < 500:
+        raise RuntimeError("La voz no respondió")
+    with CANDADO_VOZ:
+        VOCES[clave] = audio
+        if len(VOCES) > 80:
+            VOCES.pop(next(iter(VOCES)))
+    return audio
+
+
+# ---------------- preparar antes de tocar (para que empiece al instante) ----------------
+def _archivo_elegidos():
+    return DESTINO / ".yureval" / "elegidos.json"
+
+
+def _cargar_elegidos():
+    try:
+        with open(_archivo_elegidos(), encoding="utf-8") as f:
+            ELEGIDOS.update({k: v for k, v in json.load(f).items() if isinstance(v, str) and VID_RE.match(v)})
+    except Exception:
+        pass
+
+
+def _guardar_elegidos():
+    try:
+        ruta = _archivo_elegidos()
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        with CANDADO_STREAM:
+            datos = dict(list(ELEGIDOS.items())[-3000:])
+        tmp = str(ruta) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False)
+        os.replace(tmp, ruta)
+    except Exception:
+        pass
+
+
+PREPARANDO = set()
+
+
+def precargar(vid, modo="audio"):
+    """Deja lista en segundo plano la dirección del audio o del video, para que al tocarlo empiece ya."""
+    if not VID_RE.match(vid or ""):
+        return
+    clave = modo + vid
+    with CANDADO_STREAM:
+        if clave in PREPARANDO or len(PREPARANDO) > 6:
+            return
+        PREPARANDO.add(clave)
+
+    def trabajo():
+        try:
+            resolver_stream(vid, modo=modo)
+        except Exception:
+            pass
+        finally:
+            with CANDADO_STREAM:
+                PREPARANDO.discard(clave)
+    threading.Thread(target=trabajo, daemon=True).start()
+
+
 def preparar_escucha(datos):
     """Encuentra el video de YouTube de una canción y deja listo su audio. Devuelve {vid}."""
     cancion = limpiar_cancion(datos.get("cancion"))
@@ -278,6 +372,7 @@ def preparar_escucha(datos):
             if vid:
                 with CANDADO_STREAM:
                     ELEGIDOS[clave] = vid
+                threading.Thread(target=_guardar_elegidos, daemon=True).start()
     else:
         vid = vid_de(str(datos.get("url") or ""))
     if not vid:
@@ -331,7 +426,7 @@ def relacionadas(semilla, excluir=(), vid=None):
     if len(salida) < 5 and vid and VID_RE.match(vid):
         try:
             opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-                        "js_runtimes": JS, "playlistend": 30}
+                        "js_runtimes": JS, "playlistend": 30, "extractor_args": VIDEO_ES}
             with yt_dlp.YoutubeDL(opciones) as ydl:
                 info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}", download=False) or {}
             for e in info.get("entries") or []:
@@ -667,7 +762,7 @@ def buscar_canciones(q):
 
 def buscar_videos(q):
     opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-                "skip_download": True, "js_runtimes": JS}
+                "skip_download": True, "js_runtimes": JS, "extractor_args": VIDEO_ES}
     with yt_dlp.YoutubeDL(opciones) as ydl:
         info = ydl.extract_info(f"ytsearch12:{q}", download=False) or {}
     res = []
@@ -697,7 +792,48 @@ def _video_de(e, canal=""):
 CANAL_RE = re.compile(r"^https?://(?:www\.|m\.)?youtube\.com/(@[\w.-]+|channel/UC[\w-]{22}|c/[\w.-]+|user/[\w.-]+)", re.I)
 
 
-FECHAS_APROX = {"youtubetab": {"approximate_date": [""]}, "youtube": {"approximate_date": [""]}}
+FECHAS_APROX = {"youtubetab": {"approximate_date": [""]}, "youtube": {"approximate_date": [""], "lang": ["es-419"]}}
+VIDEO_ES = {"youtube": {"lang": ["es-419"]}}   # títulos traducidos al español cuando el video los tiene
+
+_UNIDADES_ES = {"segundo": "second", "minuto": "minute", "hora": "hour", "dia": "day", "día": "day",
+                "semana": "week", "mes": "month", "meses": "months", "año": "year", "ano": "year"}
+
+
+def _fechas_en_espanol():
+    """Con YouTube en español las fechas llegan como "hace 3 días": se traducen para que yt-dlp las entienda."""
+    try:
+        from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor as B
+    except Exception:
+        try:
+            from yt_dlp.extractor.youtube import YoutubeBaseInfoExtractor as B
+        except Exception:
+            return
+    original = B.__dict__.get("extract_relative_time")
+    if original is None or getattr(original, "_yureval", False):
+        return
+    funcion = original.__func__ if isinstance(original, classmethod) else original
+
+    def traducir(cls, texto):
+        t = str(texto or "")
+        m = re.search(r"hace\s+(\d+)\s+(segundos?|minutos?|horas?|d[ií]as?|semanas?|meses|mes|a[ñn]os?)", t, re.I)
+        if m:
+            u = m.group(2).lower()
+            base = _UNIDADES_ES.get(u) or _UNIDADES_ES.get(u.rstrip("s"), "day")
+            t = f"{m.group(1)} {base.rstrip('s')}s ago"
+        elif re.search(r"\bhoy\b", t, re.I):
+            t = "today"
+        elif re.search(r"\bayer\b", t, re.I):
+            t = "yesterday"
+        return funcion(cls, t)
+    nueva = classmethod(traducir)
+    nueva.__func__._yureval = True
+    try:
+        B.extract_relative_time = nueva
+    except Exception:
+        pass
+
+
+_fechas_en_espanol()
 
 
 def videos_de_canal(url_canal, cuantos=40):
@@ -722,7 +858,8 @@ def buscar_videos_completo(q):
     cualquier otra cosa busca videos por título."""
     vid = vid_de(q) or (q if VID_RE.match(q) and not q.isalpha() else "")
     if vid:
-        opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "js_runtimes": JS}
+        opciones = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True, "js_runtimes": JS,
+                    "extractor_args": VIDEO_ES}
         with yt_dlp.YoutubeDL(opciones) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False, process=False) or {}
         v = _video_de(dict(info, id=vid))
@@ -735,7 +872,7 @@ def buscar_videos_completo(q):
         nonlocal canal
         try:
             opciones = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-                        "js_runtimes": JS, "playlistend": 3}
+                        "js_runtimes": JS, "playlistend": 3, "extractor_args": VIDEO_ES}
             url = "https://www.youtube.com/results?" + urlencode({"search_query": q, "sp": "EgIQAg=="})
             with yt_dlp.YoutubeDL(opciones) as ydl:
                 info = ydl.extract_info(url, download=False) or {}
@@ -1140,25 +1277,20 @@ def controlar_lote(lote_id, accion):
 
 
 def _asegurar_portada(cid, ruta, vid):
-    """Toda canción descargada queda con portada: la del álbum (iTunes) o, si no hay, la imagen del video."""
+    """Toda canción descargada queda con la portada de su disco o, si no hay, una foto del artista.
+    Nunca la imagen del video (salen escenas de películas o portadas que no son del disco)."""
     try:
         BIB.escanear()
         c = BIB.canciones.get(cid)
-        if not c or c["portada"]:
+        if not c:
             return
-        try:
+        if c["portada"]:
+            BIB.revisar_portada(cid)
+        else:
             BIB.enriquecer(cid)
-            with BIB.candado:
-                BIB.db.setdefault(cid, {})["buscado2"] = True
-        except Exception:
-            pass
+        with BIB.candado:
+            BIB.db.setdefault(cid, {}).update(buscado2=True, portada3=True)
         BIB.escanear()
-        c = BIB.canciones.get(cid)
-        if c and not c["portada"] and vid:
-            img = miniatura_cuadrada(vid)
-            if img:
-                BIB.escribir_etiquetas(ruta, portada=img, mime="image/jpeg")
-                BIB.escanear()
     except Exception:
         pass
 
@@ -1402,13 +1534,24 @@ class Manejador(BaseHTTPRequestHandler):
 
     def _get(self, ruta):
         if ruta == "/api/info" and getattr(self, "remoto", False):
-            return self._json({"ok": True, "app": "Yureval", "remoto": True})
+            return self._json({"ok": True, "app": "Yureval", "remoto": True, "voz": hay_voz()})
         m = re.fullmatch(r"/api/stream/([A-Za-z0-9_-]{11})", ruta)
         if m:
             return self._stream(m.group(1))
         m = re.fullmatch(r"/api/video/([A-Za-z0-9_-]{11})", ruta)
         if m:
             return self._stream(m.group(1), "video")
+        m = re.fullmatch(r"/api/precargar/([A-Za-z0-9_-]{11})", ruta)
+        if m:
+            precargar(m.group(1), "video" if self._consulta("modo") == "video" else "audio")
+            return self._json({"ok": True})
+        if ruta == "/api/voz":
+            try:
+                audio = voz_natural(self._consulta("t"))
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": mensaje_error(e)}, 503)
+            self._cabeceras(200, "audio/mpeg", len(audio), {"Cache-Control": "max-age=86400"})
+            return self.wfile.write(audio)
         if ruta == "/api/videos":
             q = self._consulta("q").strip()[:300]
             try:
@@ -1437,7 +1580,7 @@ class Manejador(BaseHTTPRequestHandler):
             return self._json({"ok": True, "app": "Yureval", "carpeta": str(DESTINO),
                                "ffmpeg": bool(FFMPEG), "yt_dlp": yt_dlp.version.__version__,
                                "red": f"http://{ip}:{PUERTO_REAL}/celular?k={CLAVE}" if ip and RED else None,
-                               "app_celular": APP_CELULAR, "duplicados": avisar_duplicados()})
+                               "app_celular": APP_CELULAR, "duplicados": avisar_duplicados(), "voz": hay_voz()})
         if ruta == "/api/biblioteca":
             return self._json(BIB.lista())
         if ruta == "/api/playlists":
@@ -1734,7 +1877,7 @@ def resumen_lote(lote):
 MIGRACIONES = {}
 
 # ---------------- acceso del celular por internet ----------------
-REMOTO_GET = re.compile(r"^/api/(info|buscar|videos|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|video/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
+REMOTO_GET = re.compile(r"^/api/(info|buscar|videos|voz|biblioteca|playlists|stream/[A-Za-z0-9_-]{11}|video/[A-Za-z0-9_-]{11}|precargar/[A-Za-z0-9_-]{11}|audio/[0-9a-f]{16}|"
                         r"portada/[0-9a-f]{16}|cancion/[0-9a-f]{16}|lote/[0-9a-f]{12}|playlists/[0-9a-f]{12}/portada)$")
 REMOTO_POST = re.compile(r"^/api/(escuchar|relacionadas|descargar|lote|migrar|migrar/leer|lote/[0-9a-f]{12}/(?:detener|reanudar|descartar))$")
 CODIGO = ""
@@ -1911,6 +2054,7 @@ def main():
     CODIGO = leer_codigo()
     BIB = Biblioteca(DESTINO)
     quitar_duplicados()
+    _cargar_elegidos()
     for _ in range(2):  # dos descargas a la vez: una canción suelta no espera a una playlist larga
         threading.Thread(target=trabajador, daemon=True).start()
     servidor = None

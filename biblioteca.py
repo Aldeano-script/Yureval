@@ -69,6 +69,144 @@ def _parecido(a, b):
     return SequenceMatcher(None, a, b).ratio()
 
 
+# ---------- portadas reales: la del disco, o una foto del artista (nunca la imagen de un video) ----------
+ALBUM_MALO = re.compile(r"soundtrack|banda sonora|\bb\.?s\.?o\b|\bost\b|motion picture|music from|from the (?:movie|film|series|motion)"
+                        r"|original (?:score|cast)|pel[ií]cula|the movie|karaoke|tribute|tributo|made famous|in the style|lullab|de cuna"
+                        r"|workout|fitness|various artists|varios artistas|compilation|recopilatorio|now that'?s", re.I)
+
+
+def _json_url(url):
+    req = urllib.request.Request(url, headers=AGENTE)
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _bajar_img(url):
+    req = urllib.request.Request(url, headers=AGENTE)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        img = r.read()
+    if img[:3] == b"\xff\xd8\xff":
+        return img, "image/jpeg"
+    if img[:8] == b"\x89PNG\r\n\x1a\n":
+        return img, "image/png"
+    return None, None
+
+
+def tam_imagen(datos):
+    """(ancho, alto) de un JPEG o PNG, sin abrirlo con nada externo."""
+    try:
+        if datos[:8] == b"\x89PNG\r\n\x1a\n":
+            return int.from_bytes(datos[16:20], "big"), int.from_bytes(datos[20:24], "big")
+        if datos[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(datos):
+                if datos[i] != 0xFF:
+                    i += 1
+                    continue
+                marca = datos[i + 1]
+                if marca in (0xD8, 0x01) or 0xD0 <= marca <= 0xD7:
+                    i += 2
+                    continue
+                largo = int.from_bytes(datos[i + 2:i + 4], "big")
+                if marca in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    return int.from_bytes(datos[i + 7:i + 9], "big"), int.from_bytes(datos[i + 5:i + 7], "big")
+                i += 2 + largo
+    except Exception:
+        pass
+    return 0, 0
+
+
+def portada_generica(datos, album=""):
+    """True si la portada guardada no es la de un disco: una imagen sacada de un video de YouTube
+    (rectangular, o recortada por ffmpeg) o la de una película / banda sonora."""
+    if not datos:
+        return True
+    if b"Lavc" in datos[:600] or b"Lavf" in datos[:600]:
+        return True
+    an, al = tam_imagen(datos)
+    if an and al and max(an, al) / max(1, min(an, al)) > 1.12:
+        return True
+    return bool(album and ALBUM_MALO.search(album))
+
+
+def _ok_artista(a, b):
+    a, b = _artistas_de(a), _artistas_de(b)
+    if not a or not b:
+        return False
+    return bool(a & b) or max(SequenceMatcher(None, x, y).ratio() for x in a for y in b) >= 0.85
+
+
+def _ok_titulo(a, b):
+    a, b = _titulo_base(a), _titulo_base(b)
+    return bool(a and b) and (a == b or SequenceMatcher(None, a, b).ratio() >= 0.82 or (len(a) > 4 and len(b) > 4 and (a in b or b in a)))
+
+
+def buscar_portada(titulo, artista, con_artista=True):
+    """La portada del disco donde viene la canción (Deezer, luego Apple Music, las mismas que usa Spotify);
+    si no hay, una foto del artista. Devuelve (imagen, mime, "disco"|"artista") o (None, None, None)."""
+    artista = re.sub(r"\s*-\s*topic$|vevo$|\s*official$", "", artista or "", flags=re.I).strip()
+    titulo = _limpiar_titulo(titulo or "")
+    if not titulo:
+        return None, None, None
+    principal = next(iter(sorted(_artistas_de(artista), key=len, reverse=True)), "") if artista else ""
+    consultas = []
+    if artista:
+        consultas.append("https://api.deezer.com/search?" + urlencode({"q": f'artist:"{artista.split(",")[0]}" track:"{_titulo_base(titulo) or titulo}"', "limit": 15}))
+        consultas.append("https://api.deezer.com/search?" + urlencode({"q": f"{artista} {titulo}", "limit": 15}))
+    for url in consultas:
+        try:
+            datos = _json_url(url).get("data") or []
+        except Exception:
+            continue
+        buenos = [t for t in datos if _ok_titulo(t.get("title") or "", titulo)
+                  and _ok_artista((t.get("artist") or {}).get("name") or "", artista)
+                  and not ALBUM_MALO.search((t.get("album") or {}).get("title") or "")]
+        for t in buenos:
+            alb = t.get("album") or {}
+            u = alb.get("cover_xl") or alb.get("cover_big")
+            if u and re.search(r"/cover/[0-9a-f]{32}/", u):
+                try:
+                    img, mime = _bajar_img(u)
+                    if img:
+                        return img, mime, "disco"
+                except Exception:
+                    pass
+    if artista:
+        try:
+            res = _json_url("https://itunes.apple.com/search?" + urlencode(
+                {"term": f"{artista} {titulo}", "entity": "song", "limit": 15, "country": "MX"})).get("results") or []
+        except Exception:
+            res = []
+        for r in res:
+            if (_ok_titulo(r.get("trackName") or "", titulo) and _ok_artista(r.get("artistName") or "", artista)
+                    and not ALBUM_MALO.search(r.get("collectionName") or "")
+                    and not ALBUM_MALO.search(r.get("collectionArtistName") or "") and r.get("artworkUrl100")):
+                try:
+                    img, mime = _bajar_img(r["artworkUrl100"].replace("100x100bb", "1000x1000bb"))
+                    if img:
+                        return img, mime, "disco"
+                except Exception:
+                    pass
+    if artista and con_artista:
+        for nombre in dict.fromkeys([artista.split(",")[0].strip(), principal]):
+            if not nombre:
+                continue
+            try:
+                arts = _json_url("https://api.deezer.com/search/artist?" + urlencode({"q": nombre, "limit": 5})).get("data") or []
+            except Exception:
+                continue
+            for a in arts:
+                u = a.get("picture_xl") or a.get("picture_big") or ""
+                if _ok_artista(a.get("name") or "", nombre) and re.search(r"/artist/[0-9a-f]{32}/", u) and (a.get("nb_fan") or 0) > 50:
+                    try:
+                        img, mime = _bajar_img(u)
+                        if img:
+                            return img, mime, "artista"
+                    except Exception:
+                        pass
+    return None, None, None
+
+
 class Biblioteca:
     def __init__(self, carpeta):
         self.carpeta = Path(carpeta)
@@ -84,6 +222,7 @@ class Biblioteca:
         self.evento = threading.Event()
         self.version = 0
         threading.Thread(target=self._trabajador, daemon=True).start()
+        threading.Thread(target=self._trabajador_portadas, daemon=True).start()
 
     # ---------- persistencia ----------
     @staticmethod
@@ -155,7 +294,7 @@ class Biblioteca:
                     if "agregada" not in meta:
                         meta["agregada"] = int(st.st_mtime * 1000)
                     vistos[cid] = dict(datos, id=cid, ruta=ruta, carpeta=os.path.dirname(rel),
-                                       agregada=meta["agregada"], video=meta.get("video", ""))
+                                       agregada=meta["agregada"], video=meta.get("video", ""), pv=meta.get("pv", 0))
                     if not meta.get("buscado2") and cid not in self.cola and (
                             datos["genero"] == SIN_GENERO or not datos["portada"]):
                         self.cola.append(cid)
@@ -206,7 +345,7 @@ class Biblioteca:
 
     # ---------- edición ----------
     def escribir_etiquetas(self, ruta, titulo=None, artista=None, album=None, genero=None,
-                           portada=None, mime="image/jpeg"):
+                           portada=None, mime="image/jpeg", quitar_portada=False):
         with self.candado:
             try:
                 tags = ID3(ruta)
@@ -220,6 +359,8 @@ class Biblioteca:
                 tags.setall("TALB", [TALB(encoding=3, text=album)])
             if genero is not None:
                 tags.setall("TCON", [TCON(encoding=3, text=genero)])
+            if quitar_portada and not portada:
+                tags.delall("APIC")
             if portada:
                 tags.delall("APIC")
                 tags.add(APIC(encoding=3, mime=mime, type=3, desc="Portada", data=portada))
@@ -310,22 +451,65 @@ class Biblioteca:
         if mejor and puntos >= 0.62:
             if c["genero"] == SIN_GENERO and mejor.get("primaryGenreName"):
                 cambios["genero"] = mejor["primaryGenreName"]
-            if not c["album"] and mejor.get("collectionName"):
+            if not c["album"] and mejor.get("collectionName") and not ALBUM_MALO.search(mejor["collectionName"]):
                 cambios["album"] = mejor["collectionName"]
             seguro = puntos >= 0.8
             if seguro and mejor.get("trackName") and _norm(titulo) != _norm(c["titulo"]) or (seguro and not c["artista"]):
                 cambios["titulo"] = mejor["trackName"]
                 cambios["artista"] = mejor.get("artistName", c["artista"])
-            if not c["portada"] and mejor.get("artworkUrl100"):
-                try:
-                    img = self._bajar(mejor["artworkUrl100"].replace("100x100bb", "600x600bb"))
-                    if img[:3] == b"\xff\xd8\xff" or img[:8] == b"\x89PNG\r\n\x1a\n":
-                        cambios["portada"] = img
-                        cambios["mime"] = "image/png" if img[:4] == b"\x89PNG" else "image/jpeg"
-                except Exception:
-                    pass
+        if not c["portada"]:
+            img, mime, _ = buscar_portada(cambios.get("titulo") or c["titulo"], cambios.get("artista") or artista_limpio)
+            if img:
+                cambios["portada"], cambios["mime"] = img, mime
         if cambios:
             self.escribir_etiquetas(c["ruta"], **cambios)
+            if cambios.get("portada"):
+                self._nueva_portada(cid)
+
+    def _nueva_portada(self, cid):
+        with self.candado:
+            m = self.db.setdefault(cid, {})
+            m["pv"] = m.get("pv", 0) + 1
+            m["portada3"] = True
+
+    def revisar_portada(self, cid):
+        """Cambia una portada sacada de un video o de una película por la del disco o una foto del artista."""
+        with self.candado:
+            c = self.canciones.get(cid)
+        if not c:
+            return
+        datos, _ = self.portada(cid)
+        if datos and not portada_generica(datos, c.get("album") or ""):
+            return
+        img, mime, _ = buscar_portada(c["titulo"], c["artista"])
+        if img:
+            self.escribir_etiquetas(c["ruta"], portada=img, mime=mime)
+            self._nueva_portada(cid)
+        elif datos:  # sin disco ni foto del artista: mejor sin portada que la imagen de un video
+            self.escribir_etiquetas(c["ruta"], quitar_portada=True)
+            self._nueva_portada(cid)
+
+    def _trabajador_portadas(self):
+        time.sleep(20)
+        while True:
+            with self.candado:
+                pend = [cid for cid in self.canciones if not self.db.get(cid, {}).get("portada3")]
+            if not pend:
+                time.sleep(60)
+                continue
+            for cid in pend:
+                try:
+                    self.revisar_portada(cid)
+                except Exception:
+                    pass
+                with self.candado:
+                    if cid in self.db:
+                        self.db[cid]["portada3"] = True
+                time.sleep(1.5)  # Deezer y Apple piden no hacer muchas búsquedas seguidas
+            try:
+                self.escanear()
+            except Exception:
+                pass
 
     def _trabajador(self):
         while True:

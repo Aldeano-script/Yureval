@@ -34,7 +34,7 @@ jobs:
           pyinstaller --noconfirm --windowed --name Yureval --icon web/icons/yureval.ico `
             --add-data "web;web" --add-binary "${deno};." `
             --hidden-import yureval --hidden-import biblioteca --hidden-import migrar --hidden-import tunel `
-            --collect-all yt_dlp --collect-all imageio_ffmpeg --collect-all webview --collect-all mutagen `
+            --collect-all yt_dlp --collect-all imageio_ffmpeg --collect-all webview --collect-all mutagen --collect-all edge_tts --collect-all aiohttp --collect-all certifi `
             --paths . escritorio.py
 
       - name: Probar Yureval.exe

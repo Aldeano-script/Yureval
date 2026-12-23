@@ -103,7 +103,7 @@ const Servidor = {
   post(url, body) { return this.pedir(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})}); },
   async canciones() { return this.pedir('api/biblioteca'); },
   audio: c => 'api/audio/' + c.id,
-  portada: c => c.portada ? 'api/portada/' + c.id + '?v=' + c.agregada + (c.v || '') : null,
+  portada: c => c.portada ? 'api/portada/' + c.id + '?v=' + c.agregada + (c.v || '') + '.' + (c.pv || 0) : null,
   editar(id, d) { return this.post('api/cancion/' + id, d); },
   eliminar(id) { return this.pedir('api/cancion/' + id, {method: 'DELETE'}); },
   async playlists() { return (await this.pedir('api/playlists')).playlists; },
@@ -232,7 +232,7 @@ const Local = {
   async agregar(meta, audio, portada) {
     const id = meta.id || ('c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
     const c = {id, titulo: meta.titulo || 'Sin título', artista: meta.artista || '', album: meta.album || '', genero: meta.genero || SIN,
-      duracion: meta.duracion || 0, agregada: meta.agregada || Date.now(), portada: !!portada, video: meta.video || ''};
+      duracion: meta.duracion || 0, agregada: meta.agregada || Date.now(), portada: !!portada, video: meta.video || '', pv: meta.pv || 0};
     await this.tx('audio', 'readwrite', s => s.put(audio, id));
     if (portada) await this.tx('portadas', 'readwrite', s => s.put(portada, id));
     await this.tx('canciones', 'readwrite', s => s.put(c, id));
@@ -383,6 +383,13 @@ function yaTengo(titulo, artistas) {
   }) || null;
 }
 const YA = 'Ya se ha descargado con anterioridad';
+const precargados = new Map();
+function precargarVid(vid, modo = 'audio') {
+  if (!vid || !Red.listo()) return; const k = modo + vid;
+  if (Date.now() - (precargados.get(k) || 0) < 20 * 60000) return;
+  precargados.set(k, Date.now());
+  fetch(Red.url('api/precargar/' + vid + (modo === 'video' ? '?modo=video' : ''))).catch(() => {});
+}
 const vidDe = u => { const m = String(u || '').match(/(?:v=|youtu\.be\/|shorts\/)([A-Za-z0-9_-]{11})/); return m ? m[1] : null; };
 
 /* ---------------- conexión con la laptop (descargar y escuchar en línea) ----------------
@@ -415,6 +422,32 @@ async function probarBase(base, codigo) {
     return d && d.app === 'Yureval' ? 'ok' : 'no';
   } catch (e) { return 'no'; }
 }
+/* La laptop cambia las portadas que eran imagen de un video o de una película por la del disco (o una
+   foto del artista). Al conectarse, el teléfono trae las que cambiaron para sus canciones. */
+let refrescandoPortadas = false;
+async function refrescarPortadas() {
+  if (S !== Local || !Red.listo() || refrescandoPortadas) return;
+  refrescandoPortadas = true;
+  try {
+    const bib = await Red.pedir('api/biblioteca');
+    let n = 0;
+    for (const lc of bib.canciones || []) {
+      const c = E.porId.get(lc.id); if (!c || (c.pv || 0) === (lc.pv || 0)) continue;
+      try {
+        if (lc.portada) {
+          const r = await fetch(Red.url('api/portada/' + lc.id)); if (!r.ok) continue;
+          const b = await r.blob(); if (!b.size) continue;
+          await Local.tx('portadas', 'readwrite', st => st.put(b, c.id));
+        } else await Local.tx('portadas', 'readwrite', st => st.delete(c.id));
+        await Local.tx('portadas', 'readwrite', st => st.delete('m:' + c.id)).catch(() => {});
+        Local.olvidar('portadas', c.id); Local.olvidar('portadas', 'm:' + c.id);
+        c.portada = !!lc.portada; c.pv = lc.pv || 0;
+        await Local.tx('canciones', 'readwrite', st => st.put(c, c.id)); n++;
+      } catch (e) {}
+    }
+    if (n) { await cargar(); if (!$('.shade') && !$('.full')) render(); }
+  } catch (e) {} finally { refrescandoPortadas = false; }
+}
 /* Cada vez que la laptop abre Yureval, su dirección de internet cambia. El teléfono escucha el aviso
    (ntfy) y se cambia solo a la dirección nueva; si se pierde la conexión, la vuelve a buscar sola. */
 const Reconexion = {
@@ -446,7 +479,7 @@ const Reconexion = {
     Red.base = base; Red.k = codigo.trim().toUpperCase(); Red.estado = 'ok';
     localStorage.setItem('y-base', base);
     if (antes !== 'ok') toast('Conectado con tu laptop');
-    pintarNav();
+    pintarNav(); setTimeout(refrescarPortadas, 4000);
     if (['buscar', 'videos', 'importar', 'migrar'].includes((location.hash.slice(1) || 'inicio').split('/')[0]) && !$('.shade')) render();
   },
   async revisar(forzar) {
@@ -463,6 +496,7 @@ const Reconexion = {
     } catch (e) {} finally { this.revisando = false; }
   },
 };
+document.addEventListener('pointerdown', () => { if (typeof P !== 'undefined' && P.dj && DJ.voz) DJ.desbloquear(); }, {passive: true});
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S && S.modo !== 'laptop') { Reconexion.iniciar(); Reconexion.revisar(true); } });
 async function conectarLaptop(codigo, silencioso) {
   codigo = String(codigo || '').trim().toUpperCase();
@@ -483,7 +517,7 @@ async function conectarLaptop(codigo, silencioso) {
     Red.base = base; Red.k = codigo; Red.estado = 'ok';
     localStorage.setItem('y-codigo', codigo); localStorage.setItem('y-base', base);
     if (!silencioso) toast('Conectado con tu laptop');
-    pintarNav(); Reconexion.iniciar(); return true;
+    pintarNav(); Reconexion.iniciar(); setTimeout(refrescarPortadas, 4000); return true;
   }
   Red.base = ''; Red.estado = res === 'codigo' ? 'codigo' : 'no';
   if (!silencioso) throw new Error(res === 'codigo' ? 'Ese código no es el de tu laptop. Revísalo en la laptop, en “Pasar al celular”.' : 'No encontré tu laptop. Abre Yureval en la laptop (con internet) y vuelve a intentarlo.');
@@ -949,6 +983,7 @@ function vBuscar(v) {
     }).join('');
     br.querySelectorAll('.res').forEach(row => { const st = enCurso.get(row.dataset.k); if (st) estadoFila(row, st); });
     br.querySelectorAll('[data-play]').forEach(b => b.onclick = () => {
+      DJ.desbloquear();
       const r = arr[+b.closest('.res').dataset.i];
       const c = cancionWeb(pest === 'c' ? r : {url: r.url, titulo: r.titulo, canal: r.canal, duracion: r.duracion, miniatura: r.miniatura});
       P.tocar([c.id], 0, false, !c.web ? false : true);
@@ -969,6 +1004,7 @@ function vBuscar(v) {
     br.innerHTML = '<p class="small">Buscando…</p>';
     try {
       const busq = ultimaBusqueda = {q: t, d: await Red.pedir('api/buscar?q=' + encodeURIComponent(t))}; pest = busq.d.canciones.length ? 'c' : 'v'; pintar();
+      { const r0 = busq.d.canciones[0]; const w = r0 && cancionWeb(r0); if (w && w.web && !w.vid) audioDe(w).catch(() => {}); }
       // canciones relacionadas con la búsqueda: la radio del primer resultado
       const top = busq.d.canciones[0];
       if (top) Red.post('api/relacionadas', {cancion: top, excluir: busq.d.canciones.map(x => clave((x.artistas || [])[0] || '') + '|' + clave(x.titulo))}).then(r => {
@@ -1465,7 +1501,8 @@ const P = {
     if (c.web) $('#np-a').textContent = '● En línea · ' + (c.artista || '');
     this.guardar();
     if (this.dj) { DJ.anunciar(c); this.rellenar(); }
-    if (c.web) { this.rellenar(); this.prepararSiguiente(); }
+    if (c.web) this.rellenar();
+    this.prepararSiguiente();
   },
   /* radio: al acercarse al final, agrega canciones parecidas (mismo artista o mismo estilo) */
   async rellenar() {
@@ -1486,9 +1523,12 @@ const P = {
       if (n) { this.guardar(); if ($('.full')) pintarFull(); }
     } catch (e) {} finally { this.llenando = false; }
   },
+  /* las dos que siguen quedan listas mientras suena esta: al cambiar de canción empieza al instante */
   prepararSiguiente() {
-    const sig = C(this.cola[this.orden[this.pos + 1]]);
-    if (sig && sig.web && !sig.vid) audioDe(sig).catch(() => {});
+    for (const k of [1, 2]) {
+      const sig = C(this.cola[this.orden[this.pos + k]]); if (!sig || !sig.web) continue;
+      if (!sig.vid) audioDe(sig).catch(() => {}); else precargarVid(sig.vid);
+    }
   },
   siguiente(auto) {
     if (!this.cola.length) return;
@@ -1855,14 +1895,56 @@ const DJ = {
   },
   hablar(texto) {
     toast('🦦 ' + texto);
-    if (!this.voz || !('speechSynthesis' in window)) return;
+    if (!this.voz) return;
+    const turno = ++this.turnoVoz;
+    this.vozNatural(texto).then(ok => { if (!ok && turno === this.turnoVoz) this.vozDelEquipo(texto); });
+  },
+  turnoVoz: 0, ctx: null, fuenteVoz: null,
+  /* El audio de la voz se toca con Web Audio: así suena encima de la música también en iPhone. */
+  desbloquear() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      if (!this.ctx) this.ctx = new AC();
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+    } catch (e) {}
+  },
+  /* voz neuronal (natural, no robótica) que genera tu laptop; si no está conectada, la mejor voz del equipo */
+  async vozNatural(texto) {
+    if (!Red.listo() || this.sinVozLaptop > Date.now()) return false;
+    try {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 9000);
+      const r = await fetch(Red.url('api/voz?t=' + encodeURIComponent(texto)), {signal: ctl.signal}); clearTimeout(t);
+      if (!r.ok) { if (r.status === 503 || r.status === 404) this.sinVozLaptop = Date.now() + 10 * 60000; return false; }
+      const datos = await r.arrayBuffer();
+      const vol = A.volume, vvol = V.volume;
+      const bajar = () => { A.volume = vol * 0.3; V.volume = vvol * 0.3; };
+      const subir = () => { A.volume = vol; V.volume = vvol; };
+      this.desbloquear();
+      if (this.ctx && this.ctx.state === 'running') {
+        const buf = await new Promise((ok, no) => { const p = this.ctx.decodeAudioData(datos, ok, no); if (p && p.catch) p.catch(no); });
+        try { this.fuenteVoz?.stop(); } catch (e) {}
+        const src = this.ctx.createBufferSource(); src.buffer = buf;
+        const g = this.ctx.createGain(); g.gain.value = 1.15; src.connect(g); g.connect(this.ctx.destination);
+        src.onended = subir; bajar(); src.start(); this.fuenteVoz = src;
+        return true;
+      }
+      const el = new Audio(URL.createObjectURL(new Blob([datos], {type: 'audio/mpeg'})));
+      el.onended = el.onerror = () => { subir(); URL.revokeObjectURL(el.src); };
+      bajar(); await el.play(); return true;
+    } catch (e) { return false; }
+  },
+  vozDelEquipo(texto) {
+    if (!('speechSynthesis' in window)) return;
     try {
       speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(texto); u.lang = 'es-MX'; u.rate = 1.05; u.pitch = 1.1;
+      const u = new SpeechSynthesisUtterance(texto); u.lang = 'es-MX'; u.rate = 1; u.pitch = 1;
       const voces = speechSynthesis.getVoices().filter(v => /^es/i.test(v.lang));
-      u.voice = voces.find(v => /es-MX/i.test(v.lang)) || voces.find(v => /es-US/i.test(v.lang)) || voces[0] || null;
+      // las voces "naturales" o "mejoradas" suenan mucho menos robóticas que las básicas
+      const buena = v => /natural|neural|online|premium|enhanced|mejorad|siri|google/i.test(v.name);
+      const mx = v => /es[-_](MX|US|419)/i.test(v.lang);
+      u.voice = voces.find(v => mx(v) && buena(v)) || voces.find(buena) || voces.find(v => /paulina|dalia|m[oó]nica|sabina/i.test(v.name)) || voces.find(mx) || voces[0] || null;
       const vol = A.volume, vvol = V.volume;
-      u.onstart = () => { A.volume = vol * 0.25; V.volume = vvol * 0.25; };
+      u.onstart = () => { A.volume = vol * 0.3; V.volume = vvol * 0.3; };
       u.onend = u.onerror = () => { A.volume = vol; V.volume = vvol; };
       speechSynthesis.speak(u);
     } catch (e) {}
@@ -1878,8 +1960,8 @@ function tarjetaDJ() {
     `<button class="btn sm" id="dj-voz">${DJ.voz ? 'Voz: sí' : 'Voz: no'}</button></div></div></div>`;
 }
 function activarDJ(v) {
-  const go = v.querySelector('#dj-go'); if (go) go.onclick = () => DJ.iniciar();
-  const vz = v.querySelector('#dj-voz'); if (vz) vz.onclick = () => { DJ.voz = !DJ.voz; localStorage.setItem('y-dj-voz', DJ.voz ? 'si' : 'no'); vz.textContent = DJ.voz ? 'Voz: sí' : 'Voz: no'; if (!DJ.voz) try { speechSynthesis.cancel(); } catch (e) {} };
+  const go = v.querySelector('#dj-go'); if (go) go.onclick = () => { DJ.desbloquear(); DJ.iniciar(); };
+  const vz = v.querySelector('#dj-voz'); if (vz) vz.onclick = () => { DJ.voz = !DJ.voz; localStorage.setItem('y-dj-voz', DJ.voz ? 'si' : 'no'); vz.textContent = DJ.voz ? 'Voz: sí' : 'Voz: no'; if (DJ.voz) DJ.desbloquear(); else { try { speechSynthesis.cancel(); } catch (e) {} try { DJ.fuenteVoz?.stop(); } catch (e) {} } };
 }
 
 /* ---------------- menú de Videos ---------------- */
@@ -1907,7 +1989,13 @@ function vVideos(v) {
       (grupos.c.length ? '<div class="vgrid">' + grupos.c.map((x, i) => tarjetaVideo(x, i, 'c')).join('') + '</div>' : '<p class="small">Este canal no tiene videos públicos.</p>');
     if (grupos.v.length) h += (d.canal ? '<h2>Más videos</h2>' : '') + '<div class="vgrid">' + grupos.v.map((x, i) => tarjetaVideo(x, i, 'v')).join('') + '</div>';
     vr.innerHTML = h || '<div class="empty"><strong>Sin resultados</strong>Prueba con otras palabras.</div>';
-    vr.querySelectorAll('.vcard').forEach(b => b.onclick = () => { const lista = grupos[b.dataset.g]; abrirVideo(lista[+b.dataset.i], lista); });
+    vr.querySelectorAll('.vcard').forEach(b => {
+      const x = () => grupos[b.dataset.g][+b.dataset.i];
+      b.onclick = () => abrirVideo(x(), grupos[b.dataset.g]);
+      b.addEventListener('pointerdown', () => precargarVid(x().vid, 'video'), {passive: true});
+      b.addEventListener('mouseenter', () => precargarVid(x().vid, 'video'), {passive: true});
+    });
+    [...grupos.c, ...grupos.v].slice(0, 2).forEach(x => precargarVid(x.vid, 'video'));
   };
   v.querySelector('#fv').onsubmit = async e => {
     e.preventDefault(); const t = q.value.trim(); if (!t) return;
@@ -2008,5 +2096,5 @@ setTimeout(() => { if ($('#view')?.textContent.includes('Cargando tu música')) 
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 })();
-window.__yureval = {P, E, C, Red, Local};  // para diagnóstico desde la consola
+window.__yureval = {P, E, C, Red, Local, DJ};  // para diagnóstico desde la consola
 }

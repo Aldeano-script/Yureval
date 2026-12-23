@@ -203,7 +203,8 @@ def prueba():
         info = json.load(r)
     with urllib.request.urlopen(url, timeout=5) as r:
         pagina = r.read().decode("utf-8", "replace")
-    ok = bool(info.get("ffmpeg")) and "Yureval" in pagina and bool(yureval.JS.get("deno", {}).get("path"))
+    ok = (bool(info.get("ffmpeg")) and "Yureval" in pagina and bool(yureval.JS.get("deno", {}).get("path"))
+          and bool(info.get("voz")))  # la voz natural de DJ Nutri viene incluida
     resultado = {"ok": ok, "info": info, "js": yureval.JS}
     (DATOS / "prueba.json").write_text(json.dumps(resultado, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps(resultado, ensure_ascii=False))
